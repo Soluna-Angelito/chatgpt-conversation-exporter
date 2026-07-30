@@ -2,13 +2,17 @@
 // ==UserScript==
 // @name         ChatGPT Conversation Exporter
 // @namespace    chatgpt.conversation.exporter
-// @version      2.3.4
-// @description  Capture and export ChatGPT conversations in multiple formats (Raw JSON, Clean JSON, Markdown) with an in-page UI panel.
+// @version      2.4.0
+// @description  Capture and export ChatGPT conversations in multiple formats (Raw JSON, Clean JSON, Markdown) with an in-page UI panel — plus a switch for ChatGPT's "long paste becomes a file attachment" behaviour.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @grant        unsafeWindow
 // @run-at       document-start
+// @noframes
 // ==/UserScript==
 
 (function () {
@@ -16,12 +20,12 @@
 
     const w = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
 
-    const BOOT = "__cce_boot_v234__";
+    const BOOT = "__cce_boot_v240__";
     if (w[BOOT]) return;
     w[BOOT] = true;
 
     const SCRIPT_NAME = "ChatGPT Exporter";
-    const VERSION = "2.3.4";
+    const VERSION = "2.4.0";
 
     /* =================================================================
        State — keyed by conversation ID so we survive SPA navigations
@@ -36,6 +40,358 @@
         includeThinking = v;
         try { localStorage.setItem("__cce_think__", v ? "1" : "0"); } catch {}
     }
+
+    /* #################################################################
+       ###                                                           ###
+       ###   LONG-PASTE CONTROL                                      ###
+       ###                                                           ###
+       ###   ChatGPT's composer form installs a capture-phase paste  ###
+       ###   handler. When one paste carries `text/plain` whose      ###
+       ###   UTF-16 length is >= 10,000 it swallows the paste and    ###
+       ###   turns it into a "Pasted text" attachment instead of     ###
+       ###   inserting it into the editor.                           ###
+       ###                                                           ###
+       ###   The check is per paste event, not per editor content —  ###
+       ###   two 6,000-unit pastes stay inline while one 12,000-unit ###
+       ###   paste does not. That is the lever:                      ###
+       ###                                                           ###
+       ###     window (capture, us)                                  ###
+       ###       → ChatGPT form (capture)                            ###
+       ###           → ProseMirror                                   ###
+       ###                                                           ###
+       ###   Cancel the oversized paste at the window, then replay   ###
+       ###   the exact same text as several sub-threshold synthetic  ###
+       ###   paste events. No React internals, no minified helpers,  ###
+       ###   no DOM surgery on ProseMirror. "Attach file" mode       ###
+       ###   simply means we never intercept.                        ###
+       ###                                                           ###
+       ###   Clipboard text lives in a local variable for the length  ###
+       ###   of one paste: never logged, stored, or transmitted.     ###
+       ###                                                           ###
+       ################################################################# */
+
+    const PASTE_KEY = "__cce_paste__";
+    const PASTE_MODES = ["native", "inline", "ask"];
+    const PASTE_MODE_SHORT = { native: "Attach file", inline: "Keep inline", ask: "Ask me" };
+    const PASTE_MODE_HINT = {
+        native: "ChatGPT's own behaviour: a long paste becomes a “Pasted text” attachment.",
+        inline: "Long pastes stay in the composer as ordinary text — no attachment.",
+        ask: "You're asked once per long paste which of the two should happen.",
+    };
+    const PASTE_DEFAULTS = {
+        mode: "inline",     // native | inline | ask
+        threshold: 10000,   // ChatGPT's conversion boundary, in UTF-16 units
+        chunkSize: 9000,    // replay chunk size; always forced below threshold
+        maxInline: 0,       // 0 = no cap. Above this, hand back to ChatGPT.
+        toasts: true,
+        debug: false,
+    };
+
+    const hasGM = typeof GM_getValue === "function" && typeof GM_setValue === "function";
+
+    function pasteClampInt(v, min, max, fallback) {
+        const n = Math.trunc(Number(v));
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+    }
+
+    function pasteSanitize(raw) {
+        const s = Object.assign({}, PASTE_DEFAULTS, raw && typeof raw === "object" ? raw : {});
+        if (!PASTE_MODES.includes(s.mode)) s.mode = PASTE_DEFAULTS.mode;   // unknown → fail open
+        s.threshold = pasteClampInt(s.threshold, 200, 10_000_000, PASTE_DEFAULTS.threshold);
+        s.chunkSize = pasteClampInt(s.chunkSize, 100, 10_000_000, PASTE_DEFAULTS.chunkSize);
+        s.maxInline = pasteClampInt(s.maxInline, 0, 100_000_000, PASTE_DEFAULTS.maxInline);
+        s.toasts = !!s.toasts;
+        s.debug = !!s.debug;
+        return s;
+    }
+
+    let pasteCfg = (function loadPasteCfg() {
+        let raw = null;
+        try { raw = hasGM ? GM_getValue(PASTE_KEY, null) : localStorage.getItem(PASTE_KEY); }
+        catch { /* storage blocked — defaults are fine */ }
+        if (typeof raw === "string") { try { raw = JSON.parse(raw); } catch { raw = null; } }
+        return pasteSanitize(raw);
+    })();
+
+    function setPasteCfg(patch) {
+        pasteCfg = pasteSanitize(Object.assign({}, pasteCfg, patch));
+        const json = JSON.stringify(pasteCfg);
+        try {
+            if (hasGM) GM_setValue(PASTE_KEY, json);
+            else localStorage.setItem(PASTE_KEY, json);
+        } catch { /* non-fatal: the setting still applies for this page */ }
+        refreshFab();
+        refreshMenu();
+        return pasteCfg;
+    }
+
+    /* Effective chunk size can never reach ChatGPT's boundary. */
+    function pasteChunk() { return Math.max(64, Math.min(pasteCfg.chunkSize, pasteCfg.threshold - 1)); }
+    function pasteDebug(...a) { if (pasteCfg.debug) console.log(`[${SCRIPT_NAME}/paste]`, ...a); }
+
+    /* ---- composer detection ------------------------------------------
+       Ordered most specific → most tolerant. The loose fallback keeps the
+       script alive if OpenAI renames the composer, but can only ever match a
+       ProseMirror contenteditable inside a <form>; native text controls are
+       rejected before any selector is tried, which is what keeps the
+       Edit-message <textarea> (a plain textarea with no conversion
+       behaviour of its own) completely untouched. */
+    const COMPOSER_SELECTORS = [
+        '#prompt-textarea.ProseMirror[contenteditable="true"]',
+        '#prompt-textarea[contenteditable="true"]',
+        'form div.ProseMirror[contenteditable="true"]',
+    ];
+
+    function matchComposer(node) {
+        if (!node || node.nodeType !== 1 || typeof node.matches !== "function") return null;
+        for (const sel of COMPOSER_SELECTORS) {
+            try { if (node.matches(sel)) return node; } catch { /* odd nodes */ }
+        }
+        return null;
+    }
+
+    function queryComposer() {
+        for (const sel of COMPOSER_SELECTORS) {
+            const el = document.querySelector(sel);
+            if (el) return el;
+        }
+        return null;
+    }
+
+    function findComposer(ev) {
+        let path = [];
+        try { path = typeof ev.composedPath === "function" ? ev.composedPath() : []; } catch {}
+        if (!path.length && ev.target) path = [ev.target];
+
+        for (const node of path) {
+            if (!node || node.nodeType !== 1) continue;
+            const tag = node.tagName;
+            if (tag === "TEXTAREA" || tag === "INPUT") return null;   // Edit-message field &c.
+            if (tag === "BODY" || tag === "HTML") break;
+            const hit = matchComposer(node);
+            if (hit) return hit;
+        }
+
+        const act = document.activeElement;
+        if (act && act.tagName !== "TEXTAREA" && act.tagName !== "INPUT") {
+            const hit = matchComposer(act) || (typeof act.closest === "function"
+                ? COMPOSER_SELECTORS.reduce((f, s) => f || act.closest(s), null) : null);
+            if (hit) return hit;
+        }
+        return null;
+    }
+
+    /* ---- chunking -----------------------------------------------------
+       Every chunk must stay under ChatGPT's threshold and must not split a
+       UTF-16 surrogate pair; breaks prefer a newline or space for tidiness.
+       Concatenating the chunks always reproduces the source exactly. */
+    function splitText(text, max) {
+        const out = [];
+        const len = text.length;
+        const lookback = Math.min(2048, Math.max(1, max >> 2));
+        let start = 0;
+
+        while (start < len) {
+            let end = Math.min(start + max, len);
+
+            if (end < len) {
+                let cut = text.lastIndexOf("\n", end - 1);
+                if (cut <= start || end - cut > lookback) cut = text.lastIndexOf(" ", end - 1);
+                if (cut > start && end - cut <= lookback) end = cut + 1;
+
+                const prev = text.charCodeAt(end - 1);
+                const next = text.charCodeAt(end);
+                if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+            }
+
+            if (end <= start) end = Math.min(start + max, len);   // never loop forever
+            out.push(text.slice(start, end));
+            start = end;
+        }
+        return out;
+    }
+
+    /* ---- replay -------------------------------------------------------- */
+    let replaying = false;
+    const SYNTHETIC = "__cce_replay__";   // marks the events we dispatch ourselves
+
+    function nextFrame() {
+        return new Promise(resolve => {
+            let done = false;
+            const fin = () => { if (!done) { done = true; resolve(); } };
+            try { w.requestAnimationFrame(fin); } catch { /* fall through to timer */ }
+            setTimeout(fin, 60);   // background tabs never fire rAF
+        });
+    }
+
+    function makePasteEvent(text) {
+        const DT = w.DataTransfer || DataTransfer;
+        const CE = w.ClipboardEvent || ClipboardEvent;
+        const dt = new DT();
+        dt.setData("text/plain", text);
+
+        const ev = new CE("paste", { clipboardData: dt, bubbles: true, cancelable: true, composed: true });
+        if (ev.clipboardData !== dt) {
+            try { Object.defineProperty(ev, "clipboardData", { value: dt, configurable: true }); } catch {}
+        }
+        try { ev[SYNTHETIC] = true; } catch { /* the replaying flag still covers us */ }
+        return ev;
+    }
+
+    /* Recovery only: put the caret back after the text already inserted.
+       Moving the DOM selection inside a contenteditable is exactly what a
+       click does, so ProseMirror picks it up normally. */
+    function placeCaretAtEnd(el) {
+        try {
+            const sel = w.getSelection();
+            if (!sel) return;
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+        } catch { /* best effort */ }
+    }
+
+    async function replayInline(editor, chunks) {
+        replaying = true;
+        try {
+            for (let i = 0; i < chunks.length; i++) {
+                const el = editor && editor.isConnected ? editor : queryComposer();
+                if (!el) throw new Error("composer disappeared during replay");
+
+                if (el !== editor) {
+                    // Composer re-rendered mid-replay: focus() alone would drop the
+                    // caret at the start of the replacement node.
+                    editor = el;
+                    try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+                    placeCaretAtEnd(el);
+                } else if (document.activeElement !== el) {
+                    try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+                }
+
+                const before = i === 0 ? el.textContent.length : -1;
+                el.dispatchEvent(makePasteEvent(chunks[i]));
+                await nextFrame();
+
+                // If the very first chunk changed nothing the editor is not
+                // accepting synthetic pastes. Bail out instead of hammering it —
+                // the clipboard is untouched, so the user can simply paste again.
+                if (i === 0 && chunks.length > 1 && el.textContent.length <= before) {
+                    throw new Error("editor did not accept the replayed paste");
+                }
+            }
+        } finally {
+            replaying = false;
+        }
+    }
+
+    /* ---- modifier tracking ---------------------------------------------
+       ClipboardEvent carries no modifier state, so remember the modifiers of
+       the Ctrl/Cmd+V keystroke that is about to produce the paste.
+       Alt+Ctrl+V inverts the current mode for that one paste. */
+    const lastPasteKey = { t: 0, alt: false };
+
+    function takeAltOverride() {
+        const fresh = Date.now() - lastPasteKey.t < 1500 && lastPasteKey.alt;
+        lastPasteKey.t = 0;
+        lastPasteKey.alt = false;
+        return fresh;
+    }
+
+    /* ---- the interception itself ---------------------------------------- */
+    function onPasteCapture(ev) {
+        let text = null;
+        let editor = null;
+        let chunks = null;
+
+        try {
+            if (replaying || ev[SYNTHETIC]) return;   // never re-enter our own replay
+
+            const clip = ev.clipboardData;
+            if (!clip) return;
+
+            // Anything file-ish stays with ChatGPT, untouched.
+            if (clip.files && clip.files.length) return;
+            try {
+                if (clip.types && Array.prototype.indexOf.call(clip.types, "Files") !== -1) return;
+            } catch { /* exotic types object — keep going */ }
+
+            text = clip.getData("text/plain");
+            if (!text) return;
+            if (text.length < pasteCfg.threshold) return;   // ChatGPT keeps it inline anyway
+
+            editor = findComposer(ev);
+            if (!editor) return;
+
+            const alt = takeAltOverride();
+            let decision = pasteCfg.mode;
+            if (alt) decision = decision === "inline" ? "native" : "inline";
+
+            pasteDebug(`paste ${text.length} units · mode=${pasteCfg.mode}${alt ? " (Alt override)" : ""}`);
+
+            if (decision === "ask") {
+                // Must be synchronous: after preventDefault() the trusted, native
+                // attachment path can no longer be reproduced faithfully.
+                decision = w.confirm(
+                    `${SCRIPT_NAME} — long paste\n\n` +
+                    `This paste is ${text.length.toLocaleString()} characters long.\n\n` +
+                    `OK      →  keep it inline in the composer\n` +
+                    `Cancel  →  let ChatGPT turn it into a “Pasted text” file`
+                ) ? "inline" : "native";
+            }
+
+            if (decision !== "inline") return;               // native / unknown → hands off
+
+            if (pasteCfg.maxInline > 0 && text.length > pasteCfg.maxInline) {
+                pasteToast(`Paste is ${text.length.toLocaleString()} chars — over the inline cap, letting ChatGPT attach it.`, "info");
+                return;
+            }
+
+            chunks = splitText(text, pasteChunk());
+            if (!chunks.length) return;
+        } catch (err) {
+            console.warn(`[${SCRIPT_NAME}] paste inspection failed, leaving it to ChatGPT:`, err);
+            return;                                          // fail open, always
+        }
+
+        // Validated, and the chunks exist — only now is it safe to take the
+        // event away from ChatGPT.
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+
+        const total = text.length;
+        const count = chunks.length;
+        text = null;                                         // don't hold the clipboard around
+
+        queueMicrotask(() => {
+            replayInline(editor, chunks)
+                .then(() => {
+                    pasteDebug(`replayed ${total} units in ${count} chunk(s)`);
+                    pasteToast(count > 1
+                        ? `Kept ${total.toLocaleString()} characters inline (${count} chunks).`
+                        : `Kept ${total.toLocaleString()} characters inline.`, "success");
+                })
+                .catch(err => {
+                    console.error(`[${SCRIPT_NAME}]`, err);
+                    pasteToast("Inline paste failed — clipboard is unchanged, press Ctrl+V again.", "error");
+                });
+        });
+    }
+
+    function onPasteKeyDown(e) {
+        if ((e.ctrlKey || e.metaKey) && !e.repeat && (e.code === "KeyV" || e.key === "v" || e.key === "V")) {
+            lastPasteKey.t = Date.now();
+            lastPasteKey.alt = !!e.altKey;
+        }
+    }
+
+    function pasteToast(msg, type) { if (pasteCfg.toasts) toast(msg, type); }
+
+    /* Registered immediately, before ChatGPT's own bundle is parsed. */
+    w.addEventListener("paste", onPasteCapture, true);
+    w.addEventListener("keydown", onPasteKeyDown, true);
 
     /* =================================================================
        URL helpers
@@ -613,7 +969,7 @@
 
     function toast(msg, type = "info") {
         if (!document.body) return;
-        if (!toastBox) {
+        if (!toastBox || !toastBox.isConnected) {
             toastBox = document.createElement("div");
             Object.assign(toastBox.style, {
                 position: "fixed", top: "50px", right: "16px", zIndex: "2147483647",
@@ -654,6 +1010,8 @@
         md:       `<svg ${svgAttrs}><path d="M2 4h20v16H2z"/><path d="M6 12V8l2 2 2-2v4"/><path d="M18 12l-2-2v4"/><path d="M16 10v4"/></svg>`,
         json:     `<svg ${svgAttrs}><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`,
         think:    `<svg ${svgAttrs}><path d="M12 2a7 7 0 0 0-4 12.7V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1.3A7 7 0 0 0 12 2z"/><line x1="9" y1="18" x2="15" y2="18"/><line x1="10" y1="21" x2="14" y2="21"/></svg>`,
+        paste:    `<svg ${svgAttrs}><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><line x1="8" y1="12" x2="16" y2="12"/><line x1="8" y1="16" x2="13" y2="16"/></svg>`,
+        edit:     `<svg ${svgAttrs}><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4z"/></svg>`,
     };
 
     function icon(name, size = 16) {
@@ -697,7 +1055,6 @@
             boxShadow: "0 2px 10px rgba(0,0,0,.35)",
             transition: "all .25s ease", padding: "11px", userSelect: "none",
         });
-        fab.title = `${SCRIPT_NAME} v${VERSION}`;
         fab.addEventListener("mouseenter", () => {
             fab.style.transform = "scale(1.08)";
             fab.style.boxShadow = "0 4px 16px rgba(0,0,0,.45)";
@@ -711,11 +1068,100 @@
     }
 
     function refreshFab() {
-        if (fab) fab.style.background = active() ? "#10a37f" : "#6e6e80";
+        if (!fab) return;
+        fab.style.background = active() ? "#10a37f" : "#6e6e80";
+        fab.title = `${SCRIPT_NAME} v${VERSION}\nLong paste: ${PASTE_MODE_SHORT[pasteCfg.mode]}`;
     }
 
     function escHtml(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
     function fmtDate(d) { return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }); }
+
+    /* ---- "Long paste" panel section ---- */
+    function makePasteSection(T) {
+        const box = document.createElement("div");
+        Object.assign(box.style, { padding: "12px 16px 14px", borderTop: `1px solid ${T.border}` });
+
+        const head = document.createElement("div");
+        Object.assign(head.style, { display: "flex", alignItems: "center", gap: "8px", marginBottom: "9px" });
+        const title = Object.assign(document.createElement("span"), { textContent: "Long paste" });
+        Object.assign(title.style, { flex: "1", fontWeight: "600", fontSize: "13px" });
+        head.append(icon("paste", 16), title);
+
+        /* segmented control */
+        const seg = document.createElement("div");
+        Object.assign(seg.style, {
+            display: "flex", gap: "2px", background: T.surface, borderRadius: "9px",
+            padding: "3px", border: `1px solid ${T.border}`,
+        });
+
+        const hint = document.createElement("div");
+        Object.assign(hint.style, { fontSize: "11.5px", color: T.dim, marginTop: "8px", minHeight: "30px" });
+
+        const foot = document.createElement("div");
+        Object.assign(foot.style, {
+            display: "flex", alignItems: "center", gap: "6px",
+            fontSize: "11px", color: T.dim, marginTop: "6px",
+        });
+
+        const btns = {};
+        for (const m of PASTE_MODES) {
+            const b = Object.assign(document.createElement("div"), { textContent: PASTE_MODE_SHORT[m] });
+            Object.assign(b.style, {
+                flex: "1", textAlign: "center", padding: "5px 2px", borderRadius: "7px",
+                fontSize: "11.5px", fontWeight: "500", cursor: "pointer", userSelect: "none",
+                transition: "background .15s, color .15s", whiteSpace: "nowrap",
+            });
+            b.onclick = () => { setPasteCfg({ mode: m }); paint(); };
+            b.onmouseenter = () => { if (pasteCfg.mode !== m) b.style.background = T.btn; };
+            b.onmouseleave = () => { if (pasteCfg.mode !== m) b.style.background = "transparent"; };
+            btns[m] = b;
+            seg.appendChild(b);
+        }
+
+        const limits = document.createElement("span");
+        limits.style.flex = "1";
+
+        const editBtn = document.createElement("div");
+        editBtn.appendChild(icon("edit", 12));
+        editBtn.title = "Change the threshold and chunk size";
+        Object.assign(editBtn.style, {
+            width: "22px", height: "22px", borderRadius: "5px", display: "flex",
+            alignItems: "center", justifyContent: "center", cursor: "pointer",
+            background: T.btn, flexShrink: "0",
+        });
+        editBtn.onmouseenter = () => editBtn.style.background = T.btnH;
+        editBtn.onmouseleave = () => editBtn.style.background = T.btn;
+        editBtn.onclick = () => {
+            const t = w.prompt(
+                "Threshold — the length at which ChatGPT converts a paste to a file.\n" +
+                "ChatGPT's current value is 10000; only change this if it moves.",
+                String(pasteCfg.threshold));
+            if (t === null) return;
+            const c = w.prompt(
+                "Replay chunk size (kept below the threshold automatically).",
+                String(pasteCfg.chunkSize));
+            setPasteCfg({ threshold: t, chunkSize: c === null ? pasteCfg.chunkSize : c });
+            paint();
+        };
+        foot.append(limits, editBtn);
+
+        function paint() {
+            for (const m of PASTE_MODES) {
+                const on = pasteCfg.mode === m;
+                btns[m].style.background = on ? "#10a37f" : "transparent";
+                btns[m].style.color = on ? "#fff" : T.dim;
+                btns[m].style.fontWeight = on ? "600" : "500";
+            }
+            hint.textContent = PASTE_MODE_HINT[pasteCfg.mode];
+            limits.textContent =
+                `threshold ${pasteCfg.threshold.toLocaleString()} · chunks of ${pasteChunk().toLocaleString()}` +
+                (pasteCfg.maxInline ? ` · cap ${pasteCfg.maxInline.toLocaleString()}` : "");
+        }
+        paint();
+
+        box.append(head, seg, hint, foot);
+        return box;
+    }
 
     function openPanel() {
         if (panel) panel.remove();
@@ -732,7 +1178,9 @@
             boxShadow: "0 8px 32px rgba(0,0,0,.35)",
             font: '13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
             opacity: "0", transform: "translateY(10px) scale(.97)",
-            transition: "all .2s cubic-bezier(.4,0,.2,1)", overflow: "hidden",
+            transition: "all .2s cubic-bezier(.4,0,.2,1)",
+            overflowX: "hidden", overflowY: "auto",
+            maxHeight: "calc(100vh - 130px)",   // the panel grew a section; stay on screen
         });
 
         /* ---- header ---- */
@@ -760,7 +1208,7 @@
 
         /* ---- info ---- */
         const info = document.createElement("div");
-        Object.assign(info.style, { padding: "14px 16px", borderBottom: `1px solid ${T.border}` });
+        Object.assign(info.style, { padding: "14px 16px" });
 
         if (m) {
             info.innerHTML = `
@@ -781,7 +1229,7 @@
 
         /* ---- export rows ---- */
         const actions = document.createElement("div");
-        Object.assign(actions.style, { padding: "0 16px" });
+        Object.assign(actions.style, { padding: "0 16px 6px", borderTop: `1px solid ${T.border}` });
 
         function makeRow(label, iconName, onDl, onCopy) {
             const row = document.createElement("div");
@@ -858,10 +1306,13 @@
         /* ---- footer ---- */
         const foot = document.createElement("div");
         Object.assign(foot.style, { padding: "8px 16px", textAlign: "center", fontSize: "11px", color: T.dim, borderTop: `1px solid ${T.border}`, background: T.surface });
-        foot.innerHTML = `<kbd style="padding:1px 4px;border:1px solid ${T.border};border-radius:3px;font-size:10px;font-family:inherit">Ctrl+Shift+E</kbd> quick export Raw JSON`;
+        foot.innerHTML =
+            `<kbd style="padding:1px 4px;border:1px solid ${T.border};border-radius:3px;font-size:10px;font-family:inherit">Ctrl+Shift+E</kbd> quick export · ` +
+            `<kbd style="padding:1px 4px;border:1px solid ${T.border};border-radius:3px;font-size:10px;font-family:inherit">Alt+Ctrl+V</kbd> invert one paste`;
 
         panel.append(hdr, info);
         if (m) panel.appendChild(actions);
+        panel.appendChild(makePasteSection(T));
         panel.appendChild(foot);
         document.body.appendChild(panel);
         requestAnimationFrame(() => { panel.style.opacity = "1"; panel.style.transform = "translateY(0) scale(1)"; });
@@ -914,11 +1365,38 @@
     }
 
     /* =================================================================
+       Tampermonkey menu
+       ================================================================= */
+    const menuIds = [];
+
+    function refreshMenu() {
+        if (typeof GM_registerMenuCommand !== "function") return;
+        if (typeof GM_unregisterMenuCommand === "function") {
+            while (menuIds.length) { try { GM_unregisterMenuCommand(menuIds.pop()); } catch {} }
+        } else if (menuIds.length) {
+            return;   // manager can't refresh labels; keep the first set
+        }
+
+        const add = (label, fn) => { try { menuIds.push(GM_registerMenuCommand(label, fn)); } catch {} };
+
+        add("Export Raw JSON", dlRaw);
+        add("Export Clean JSON", dlClean);
+        add("Export Markdown", dlMarkdown);
+        for (const m of PASTE_MODES) {
+            add(`Long paste: ${pasteCfg.mode === m ? "●" : "○"} ${PASTE_MODE_SHORT[m]}`, () => {
+                setPasteCfg({ mode: m });
+                toast(`Long paste: ${PASTE_MODE_HINT[m]}`, "info");
+            });
+        }
+        add(`${pasteCfg.debug ? "☑" : "☐"} Paste diagnostics in console`, () => setPasteCfg({ debug: !pasteCfg.debug }));
+    }
+
+    /* =================================================================
        Init
        ================================================================= */
     function boot() {
         if (!document.body) {
-            if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+            if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
             else setTimeout(boot, 50);
             return;
         }
@@ -927,14 +1405,21 @@
         bindKeys();
         watchNav();
         bindClickAway();
+        refreshMenu();
+        pasteDebug(`ready · mode=${pasteCfg.mode} threshold=${pasteCfg.threshold} chunk=${pasteChunk()}`);
     }
 
     boot();
 
-    // GM_registerMenuCommand("Export Raw JSON",   dlRaw);
-    // GM_registerMenuCommand("Export Clean JSON", dlClean);
-    // GM_registerMenuCommand("Export Markdown",   dlMarkdown);
-    // GM_registerMenuCommand("Copy Clean JSON",   cpClean);
-    // GM_registerMenuCommand("Copy Markdown",     cpMarkdown);
+    /* Narrow test hook used by paste-test-harness.html. Exposes no clipboard
+       data — only the pure helpers and the settings object. */
+    w.__clpc__ = {
+        version: VERSION,
+        get settings() { return Object.assign({}, pasteCfg); },
+        set(patch) { return setPasteCfg(patch); },
+        splitText,
+        findComposer,
+        effChunk: pasteChunk,
+    };
 
 })();

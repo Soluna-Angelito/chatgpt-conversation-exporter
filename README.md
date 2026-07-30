@@ -1,11 +1,11 @@
 # ChatGPT Conversation Exporter
 
-[![Version](https://img.shields.io/badge/version-2.3.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-2.4.0-blue.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Tampermonkey](https://img.shields.io/badge/Tampermonkey-compatible-brightgreen.svg)](https://www.tampermonkey.net/)
 [![ChatGPT](https://img.shields.io/badge/ChatGPT-chatgpt.com-74aa9c.svg)](https://chatgpt.com)
 
-A Tampermonkey userscript that captures ChatGPT conversations directly from the API and lets you export them as **Raw JSON**, **Clean JSON**, or **Markdown** — all from a sleek in-page panel.
+A Tampermonkey userscript that captures ChatGPT conversations directly from the API and lets you export them as **Raw JSON**, **Clean JSON**, or **Markdown** — all from a sleek in-page panel. It can also keep long pasted text inline instead of letting ChatGPT turn it into a file attachment.
 
 ## Why?
 
@@ -24,6 +24,10 @@ ChatGPT has no built-in per-conversation export. This script intercepts the same
   - Supports o1-style thinking tool messages, `reasoning_recap`, and `thoughts` content types.
   - Preference is persisted in `localStorage` across sessions.
 - **Download or copy** — every format can be downloaded as a file; Clean JSON and Markdown can also be copied to the clipboard.
+- **Long-paste control** — choose whether a paste of 10,000 or more characters stays inline, becomes ChatGPT's native "Pasted text" attachment, or prompts you each time.
+  - Inline mode safely replays the text in sub-threshold chunks without changing the clipboard.
+  - `Alt+Ctrl+V` (or `Alt+Cmd+V` on macOS) temporarily inverts the configured behavior for one paste.
+  - The selected mode and advanced threshold/chunk settings persist through the userscript manager.
 - **Floating Action Button** — a small download icon sits in the bottom-right corner; turns **green** when the current conversation has captured data.
 - **Info panel** — shows conversation title, model, message counts, creation/update dates, and conversation ID.
 - **Keyboard shortcut** — `Ctrl+Shift+E` instantly downloads the Raw JSON.
@@ -51,6 +55,20 @@ ChatGPT has no built-in per-conversation export. This script intercepts the same
 | Markdown | `{title}.md` | Yes | Yes |
 
 > **Tip:** If the FAB is grey and the panel says *"No data captured"*, simply **refresh** the page so the script can intercept the API response.
+
+## Long-Paste Control
+
+ChatGPT normally converts a single plain-text paste of 10,000 or more UTF-16 characters into a "Pasted text" attachment. The export panel and Tampermonkey menu provide three modes:
+
+| Mode | Behavior |
+|------|----------|
+| **Keep inline** | Inserts the text into the composer in safe sub-threshold chunks. This is the default. |
+| **Attach file** | Leaves ChatGPT's native long-paste behavior unchanged. |
+| **Ask me** | Prompts once for each long paste. |
+
+The interception only applies to plain text pasted into ChatGPT's main ProseMirror composer. File-containing clipboard data and ordinary input or textarea fields are left untouched. Clipboard text is not logged, stored, or transmitted by the userscript.
+
+Use the pencil button beside the mode selector to adjust the detected threshold and replay chunk size if ChatGPT changes its boundary. `Alt+Ctrl+V` (or `Alt+Cmd+V`) inverts the current behavior for one paste.
 
 ## Export Format Details
 
@@ -135,6 +153,7 @@ Code blocks, reasoning/thought content, and citations (as numbered footnotes wit
 | Shortcut | Action |
 |----------|--------|
 | `Ctrl+Shift+E` | Download Raw JSON for the current conversation |
+| `Alt+Ctrl+V` / `Alt+Cmd+V` | Invert the configured long-paste behavior once |
 
 ## How It Works
 
@@ -143,6 +162,7 @@ Code blocks, reasoning/thought content, and citations (as numbered footnotes wit
 3. **Storage** — Captured JSON is held in a `Map` on the page's `window` object, keyed by conversation ID. This survives SPA navigations without a full reload.
 4. **Navigation tracking** — `history.pushState`, `history.replaceState`, and `popstate` are monitored to update the FAB indicator and refresh the panel when you switch conversations.
 5. **Export** — Downloads use a temporary `<a download>` element with a `Blob` URL. Clipboard copy uses `navigator.clipboard.writeText` with a `textarea` + `execCommand('copy')` fallback.
+6. **Long-paste handling** — A capture-phase paste listener runs before ChatGPT's composer handler. In inline mode, it cancels an oversized plain-text paste and replays the exact text as smaller paste events, preserving surrogate pairs and preferring whitespace boundaries.
 
 ## Compatibility
 
