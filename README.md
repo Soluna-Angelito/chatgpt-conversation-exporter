@@ -1,6 +1,6 @@
 # ChatGPT Conversation Exporter
 
-[![Version](https://img.shields.io/badge/version-2.4.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-2.4.1-blue.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Tampermonkey](https://img.shields.io/badge/Tampermonkey-compatible-brightgreen.svg)](https://www.tampermonkey.net/)
 [![ChatGPT](https://img.shields.io/badge/ChatGPT-chatgpt.com-74aa9c.svg)](https://chatgpt.com)
@@ -26,8 +26,10 @@ ChatGPT has no built-in per-conversation export. This script intercepts the same
 - **Download or copy** — every format can be downloaded as a file; Clean JSON and Markdown can also be copied to the clipboard.
 - **Long-paste control** — choose whether a paste of 10,000 or more characters stays inline, becomes ChatGPT's native "Pasted text" attachment, or prompts you each time.
   - Inline mode safely replays the text in sub-threshold chunks without changing the clipboard.
+  - Automatically waits for delayed editor updates, lowers the chunk size if ChatGPT's limit changes, and falls back to the browser's `insertText` editing path if synthetic paste events stop working.
   - `Alt+Ctrl+V` (or `Alt+Cmd+V` on macOS) temporarily inverts the configured behavior for one paste.
   - The selected mode and advanced threshold/chunk settings persist through the userscript manager.
+  - Tampermonkey menu commands can print privacy-safe diagnostics or reset the learned paste calibration.
 - **Floating Action Button** — a small download icon sits in the bottom-right corner; turns **green** when the current conversation has captured data.
 - **Info panel** — shows conversation title, model, message counts, creation/update dates, and conversation ID.
 - **Keyboard shortcut** — `Ctrl+Shift+E` instantly downloads the Raw JSON.
@@ -69,6 +71,8 @@ ChatGPT normally converts a single plain-text paste of 10,000 or more UTF-16 cha
 The interception only applies to plain text pasted into ChatGPT's main ProseMirror composer. File-containing clipboard data and ordinary input or textarea fields are left untouched. Clipboard text is not logged, stored, or transmitted by the userscript.
 
 Use the pencil button beside the mode selector to adjust the detected threshold and replay chunk size if ChatGPT changes its boundary. `Alt+Ctrl+V` (or `Alt+Cmd+V`) inverts the current behavior for one paste.
+
+If ChatGPT changes its editor behavior, the userscript probes smaller replay chunks and then the browser's native `insertText` editing command. A successful fallback is remembered for later pastes. Use **Diagnose long paste…** in the Tampermonkey menu to print the current settings, composer match, and last error to the browser console without exposing clipboard contents. **Reset paste calibration** restores the default chunk size and automatic delivery strategy.
 
 ## Export Format Details
 

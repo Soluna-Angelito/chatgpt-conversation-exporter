@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         ChatGPT Conversation Exporter
 // @namespace    chatgpt.conversation.exporter
-// @version      2.4.0
+// @version      2.4.1
 // @description  Capture and export ChatGPT conversations in multiple formats (Raw JSON, Clean JSON, Markdown) with an in-page UI panel — plus a switch for ChatGPT's "long paste becomes a file attachment" behaviour.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -20,12 +20,12 @@
 
     const w = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
 
-    const BOOT = "__cce_boot_v240__";
+    const BOOT = "__cce_boot_v241__";
     if (w[BOOT]) return;
     w[BOOT] = true;
 
     const SCRIPT_NAME = "ChatGPT Exporter";
-    const VERSION = "2.4.0";
+    const VERSION = "2.4.1";
 
     /* =================================================================
        State — keyed by conversation ID so we survive SPA navigations
@@ -72,6 +72,7 @@
 
     const PASTE_KEY = "__cce_paste__";
     const PASTE_MODES = ["native", "inline", "ask"];
+    const STRATEGIES = ["auto", "paste", "insertText"];
     const PASTE_MODE_SHORT = { native: "Attach file", inline: "Keep inline", ask: "Ask me" };
     const PASTE_MODE_HINT = {
         native: "ChatGPT's own behaviour: a long paste becomes a “Pasted text” attachment.",
@@ -83,6 +84,7 @@
         threshold: 10000,   // ChatGPT's conversion boundary, in UTF-16 units
         chunkSize: 9000,    // replay chunk size; always forced below threshold
         maxInline: 0,       // 0 = no cap. Above this, hand back to ChatGPT.
+        strategy: "auto",   // auto | paste | insertText — how chunks reach the editor
         toasts: true,
         debug: false,
     };
@@ -98,6 +100,7 @@
     function pasteSanitize(raw) {
         const s = Object.assign({}, PASTE_DEFAULTS, raw && typeof raw === "object" ? raw : {});
         if (!PASTE_MODES.includes(s.mode)) s.mode = PASTE_DEFAULTS.mode;   // unknown → fail open
+        if (!STRATEGIES.includes(s.strategy)) s.strategy = "auto";
         s.threshold = pasteClampInt(s.threshold, 200, 10_000_000, PASTE_DEFAULTS.threshold);
         s.chunkSize = pasteClampInt(s.chunkSize, 100, 10_000_000, PASTE_DEFAULTS.chunkSize);
         s.maxInline = pasteClampInt(s.maxInline, 0, 100_000_000, PASTE_DEFAULTS.maxInline);
@@ -186,26 +189,34 @@
        Every chunk must stay under ChatGPT's threshold and must not split a
        UTF-16 surrogate pair; breaks prefer a newline or space for tidiness.
        Concatenating the chunks always reproduces the source exactly. */
+    /* Where one chunk should end: under `max`, never inside a UTF-16
+       surrogate pair, and preferring a newline or space nearby. Split out of
+       splitText() so the replay can take chunks one at a time and change its
+       mind about the size partway through. */
+    function chunkEnd(text, start, max) {
+        const len = text.length;
+        let end = Math.min(start + max, len);
+
+        if (end < len) {
+            const lookback = Math.min(2048, Math.max(1, max >> 2));
+            let cut = text.lastIndexOf("\n", end - 1);
+            if (cut <= start || end - cut > lookback) cut = text.lastIndexOf(" ", end - 1);
+            if (cut > start && end - cut <= lookback) end = cut + 1;
+
+            const prev = text.charCodeAt(end - 1);
+            const next = text.charCodeAt(end);
+            if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+        }
+
+        if (end <= start) end = Math.min(start + max, len);   // never loop forever
+        return end;
+    }
+
     function splitText(text, max) {
         const out = [];
-        const len = text.length;
-        const lookback = Math.min(2048, Math.max(1, max >> 2));
         let start = 0;
-
-        while (start < len) {
-            let end = Math.min(start + max, len);
-
-            if (end < len) {
-                let cut = text.lastIndexOf("\n", end - 1);
-                if (cut <= start || end - cut > lookback) cut = text.lastIndexOf(" ", end - 1);
-                if (cut > start && end - cut <= lookback) end = cut + 1;
-
-                const prev = text.charCodeAt(end - 1);
-                const next = text.charCodeAt(end);
-                if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
-            }
-
-            if (end <= start) end = Math.min(start + max, len);   // never loop forever
+        while (start < text.length) {
+            const end = chunkEnd(text, start, max);
             out.push(text.slice(start, end));
             start = end;
         }
@@ -254,37 +265,191 @@
         } catch { /* best effort */ }
     }
 
-    async function replayInline(editor, chunks) {
+    /* ---- delivery strategies ------------------------------------------
+       "paste" replays a synthetic ClipboardEvent — the supported editor path.
+       "insertText" is the fallback for the day ChatGPT stops honouring
+       synthetic pastes: it goes through the browser's own editing pipeline
+       (beforeinput/input), which ProseMirror also handles, rather than
+       touching ProseMirror's DOM directly. */
+    const MIN_CHUNK = 500;
+
+    function insertViaExecCommand(el, text) {
+        try {
+            if (document.activeElement !== el) {
+                try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+            }
+            return document.execCommand("insertText", false, text) === true;
+        } catch { return false; }
+    }
+
+    function deliverChunk(el, text, strategy) {
+        if (strategy === "insertText") return insertViaExecCommand(el, text);
+        el.dispatchEvent(makePasteEvent(text));
+        return true;   // dispatch reports nothing; growth is measured separately
+    }
+
+    /* Wait for the composer to actually grow.
+
+       This used to be a single requestAnimationFrame, and that was the bug: a
+       synthetic event dispatched from a microtask is not a discrete user
+       gesture, so React is free to schedule the flush rather than run it
+       inline. One frame later the text may genuinely not be there yet — and
+       the old code called that a failure and aborted a paste that was about
+       to succeed. Poll patiently instead. */
+    function waitForGrowth(el, baseline, timeoutMs) {
+        return new Promise(resolve => {
+            const t0 = Date.now();
+            const poll = () => {
+                let len;
+                try { len = el.textContent.length; } catch { return resolve(false); }
+                if (len > baseline) return resolve(true);
+                if (!el.isConnected) return resolve(false);
+                if (Date.now() - t0 >= timeoutMs) return resolve(false);
+                setTimeout(poll, 40);
+            };
+            poll();
+        });
+    }
+
+    /* The composer that is on the page right now, focused and ready. */
+    function liveComposer(editor) {
+        if (editor && editor.isConnected) {
+            if (document.activeElement !== editor) {
+                try { editor.focus({ preventScroll: true }); } catch { editor.focus(); }
+            }
+            return editor;
+        }
+        const el = queryComposer();
+        if (!el) return null;
+        // Re-rendered mid-replay: focus() alone would drop the caret at the
+        // start of the replacement node.
+        try { el.focus({ preventScroll: true }); } catch { el.focus(); }
+        placeCaretAtEnd(el);
+        return el;
+    }
+
+    let lastFailure = null;
+
+    /* Deliver the text to the composer in sub-threshold pieces.
+
+       The first piece is a probe: if it does not land, the mechanism has
+       changed under us, so walk a ladder — smaller chunks first (ChatGPT's
+       limit may have moved down), then the insertText fallback (synthetic
+       pastes may no longer be honoured). Whatever works is remembered, so a
+       changed ChatGPT costs at most one awkward paste rather than every
+       paste from then on. */
+    async function replayInline(editor, text) {
         replaying = true;
         try {
-            for (let i = 0; i < chunks.length; i++) {
-                const el = editor && editor.isConnected ? editor : queryComposer();
-                if (!el) throw new Error("composer disappeared during replay");
+            let el = liveComposer(editor);
+            if (!el) throw new Error("the composer went away before the replay started");
 
-                if (el !== editor) {
-                    // Composer re-rendered mid-replay: focus() alone would drop the
-                    // caret at the start of the replacement node.
-                    editor = el;
-                    try { el.focus({ preventScroll: true }); } catch { el.focus(); }
-                    placeCaretAtEnd(el);
-                } else if (document.activeElement !== el) {
-                    try { el.focus({ preventScroll: true }); } catch { el.focus(); }
-                }
+            const startLen = el.textContent.length;
+            const wantSize = pasteChunk();
+            const wantStrategy = pasteCfg.strategy === "insertText" ? "insertText" : "paste";
 
-                const before = i === 0 ? el.textContent.length : -1;
-                el.dispatchEvent(makePasteEvent(chunks[i]));
-                await nextFrame();
-
-                // If the very first chunk changed nothing the editor is not
-                // accepting synthetic pastes. Bail out instead of hammering it —
-                // the clipboard is untouched, so the user can simply paste again.
-                if (i === 0 && chunks.length > 1 && el.textContent.length <= before) {
-                    throw new Error("editor did not accept the replayed paste");
-                }
+            const ladder = [{ strategy: wantStrategy, size: wantSize }];
+            if (wantStrategy === "paste") {
+                if (wantSize > 3000) ladder.push({ strategy: "paste", size: 3000 });
+                if (wantSize > MIN_CHUNK) ladder.push({ strategy: "paste", size: MIN_CHUNK });
+                ladder.push({ strategy: "insertText", size: wantSize });
             }
+
+            let landed = null;
+            let pos = 0;
+            for (let s = 0; s < ladder.length; s++) {
+                el = liveComposer(el);
+                if (!el) throw new Error("the composer went away during the replay");
+                const step = ladder[s];
+                const end = chunkEnd(text, 0, step.size);
+                const base = el.textContent.length;
+                deliverChunk(el, text.slice(0, end), step.strategy);
+                // Generous on the first attempt: a slow flush must never be
+                // mistaken for a broken one.
+                if (await waitForGrowth(el, base, s === 0 ? 1500 : 800)) {
+                    landed = step;
+                    pos = end;
+                    break;
+                }
+                pasteDebug("probe failed - strategy=" + step.strategy + " size=" + step.size);
+            }
+
+            if (!landed) {
+                throw new Error("the composer accepted neither a replayed paste nor insertText");
+            }
+
+            // Remember what worked.
+            const patch = {};
+            if (landed.strategy === "insertText" && pasteCfg.strategy !== "insertText") {
+                patch.strategy = "insertText";
+            }
+            if (landed.strategy === "paste" && landed.size < wantSize) {
+                patch.chunkSize = landed.size;
+            }
+            if (Object.keys(patch).length) {
+                setPasteCfg(patch);
+                pasteToast(patch.strategy
+                    ? "ChatGPT stopped accepting replayed pastes — switched to the insert fallback."
+                    : "ChatGPT's paste limit appears to have moved — chunk size lowered to "
+                      + landed.size.toLocaleString() + ".",
+                    "info");
+            }
+
+            let count = 1;
+            while (pos < text.length) {
+                el = liveComposer(el);
+                if (!el) throw new Error("the composer went away during the replay");
+                const end = chunkEnd(text, pos, landed.size);
+                deliverChunk(el, text.slice(pos, end), landed.strategy);
+                pos = end;
+                count++;
+                await nextFrame();
+            }
+
+            /* Informational only, and deliberately never fatal. ProseMirror
+               turns newlines into block boundaries, so textContent can never be
+               compared exactly against the source — and a bad comparison here
+               is precisely what used to break working pastes. */
+            pasteDebug("replay done - " + text.length + " units in " + count + " chunk(s) via "
+                + landed.strategy + ", textContent +"
+                + ((el ? el.textContent.length : startLen) - startLen));
+
+            lastFailure = null;
+            return { chunks: count, strategy: landed.strategy, size: landed.size };
+        } catch (err) {
+            lastFailure = { at: new Date().toISOString(), message: String((err && err.message) || err) };
+            throw err;
         } finally {
             replaying = false;
         }
+    }
+
+    /* One-shot report for when something changes on ChatGPT's side. Prints to
+       the console and contains no clipboard content. */
+    function diagnose() {
+        const el = queryComposer();
+        let matched = null;
+        if (el) {
+            for (const sel of COMPOSER_SELECTORS) {
+                try { if (el.matches(sel)) { matched = sel; break; } } catch {}
+            }
+        }
+        const report = {
+            script: SCRIPT_NAME + " v" + VERSION,
+            settings: Object.assign({}, pasteCfg),
+            effectiveChunkSize: pasteChunk(),
+            composerFound: !!el,
+            composerMatchedSelector: matched,
+            composerTag: el ? el.tagName : null,
+            composerId: el ? el.id : null,
+            composerIsContentEditable: el ? el.isContentEditable : null,
+            lastFailure,
+        };
+        console.log(`[${SCRIPT_NAME}]`, "diagnostics", report);
+        pasteToast(el
+            ? "Diagnostics written to the browser console (F12 → Console)."
+            : "No ChatGPT composer found on this page.", el ? "info" : "error");
+        return report;
     }
 
     /* ---- modifier tracking ---------------------------------------------
@@ -304,10 +469,9 @@
     function onPasteCapture(ev) {
         let text = null;
         let editor = null;
-        let chunks = null;
 
         try {
-            if (replaying || ev[SYNTHETIC]) return;   // never re-enter our own replay
+            if (replaying || ev[SYNTHETIC]) return;       // never re-enter our own replay
 
             const clip = ev.clipboardData;
             if (!clip) return;
@@ -320,7 +484,7 @@
 
             text = clip.getData("text/plain");
             if (!text) return;
-            if (text.length < pasteCfg.threshold) return;   // ChatGPT keeps it inline anyway
+            if (text.length < pasteCfg.threshold) return;  // ChatGPT would keep it inline anyway
 
             editor = findComposer(ev);
             if (!editor) return;
@@ -329,53 +493,50 @@
             let decision = pasteCfg.mode;
             if (alt) decision = decision === "inline" ? "native" : "inline";
 
-            pasteDebug(`paste ${text.length} units · mode=${pasteCfg.mode}${alt ? " (Alt override)" : ""}`);
+            pasteDebug("paste " + text.length + " units - mode=" + pasteCfg.mode + (alt ? " (Alt override)" : ""));
 
             if (decision === "ask") {
                 // Must be synchronous: after preventDefault() the trusted, native
                 // attachment path can no longer be reproduced faithfully.
                 decision = w.confirm(
-                    `${SCRIPT_NAME} — long paste\n\n` +
-                    `This paste is ${text.length.toLocaleString()} characters long.\n\n` +
-                    `OK      →  keep it inline in the composer\n` +
-                    `Cancel  →  let ChatGPT turn it into a “Pasted text” file`
+                    SCRIPT_NAME + "\n\n" +
+                    "This paste is " + text.length.toLocaleString() + " characters long.\n\n" +
+                    "OK      \u2192  keep it inline in the composer\n" +
+                    "Cancel  \u2192  let ChatGPT turn it into a \u201cPasted text\u201d file"
                 ) ? "inline" : "native";
             }
 
-            if (decision !== "inline") return;               // native / unknown → hands off
+            if (decision !== "inline") return;            // native / unknown → hands off
 
             if (pasteCfg.maxInline > 0 && text.length > pasteCfg.maxInline) {
-                pasteToast(`Paste is ${text.length.toLocaleString()} chars — over the inline cap, letting ChatGPT attach it.`, "info");
+                pasteToast("Paste is " + text.length.toLocaleString()
+                    + " chars — over the inline cap, letting ChatGPT attach it.", "info");
                 return;
             }
-
-            chunks = splitText(text, pasteChunk());
-            if (!chunks.length) return;
         } catch (err) {
-            console.warn(`[${SCRIPT_NAME}] paste inspection failed, leaving it to ChatGPT:`, err);
-            return;                                          // fail open, always
+            console.warn(`[${SCRIPT_NAME}]`, "paste inspection failed, leaving it to ChatGPT:", err);
+            return;                                       // fail open, always
         }
 
-        // Validated, and the chunks exist — only now is it safe to take the
-        // event away from ChatGPT.
+        // Validated — only now is it safe to take the event away from ChatGPT.
         ev.preventDefault();
         ev.stopImmediatePropagation();
 
+        const payload = text;
         const total = text.length;
-        const count = chunks.length;
-        text = null;                                         // don't hold the clipboard around
+        text = null;                                      // release the outer binding
 
         queueMicrotask(() => {
-            replayInline(editor, chunks)
-                .then(() => {
-                    pasteDebug(`replayed ${total} units in ${count} chunk(s)`);
-                    pasteToast(count > 1
-                        ? `Kept ${total.toLocaleString()} characters inline (${count} chunks).`
-                        : `Kept ${total.toLocaleString()} characters inline.`, "success");
+            replayInline(editor, payload)
+                .then(res => {
+                    pasteToast(res.chunks > 1
+                        ? "Kept " + total.toLocaleString() + " characters inline (" + res.chunks + " chunks)."
+                        : "Kept " + total.toLocaleString() + " characters inline.", "success");
                 })
                 .catch(err => {
                     console.error(`[${SCRIPT_NAME}]`, err);
-                    pasteToast("Inline paste failed — clipboard is unchanged, press Ctrl+V again.", "error");
+                    pasteToast("Inline paste failed — " + err.message
+                        + ". Clipboard is unchanged, press Ctrl+V again.", "error");
                 });
         });
     }
@@ -1389,6 +1550,11 @@
             });
         }
         add(`${pasteCfg.debug ? "☑" : "☐"} Paste diagnostics in console`, () => setPasteCfg({ debug: !pasteCfg.debug }));
+        add("Diagnose long paste…", diagnose);
+        add("Reset paste calibration", () => {
+            setPasteCfg({ chunkSize: PASTE_DEFAULTS.chunkSize, strategy: "auto" });
+            toast("Chunk size and delivery strategy reset to defaults.", "info");
+        });
     }
 
     /* =================================================================
@@ -1415,10 +1581,13 @@
        data — only the pure helpers and the settings object. */
     w.__clpc__ = {
         version: VERSION,
+        get busy() { return replaying; },
         get settings() { return Object.assign({}, pasteCfg); },
         set(patch) { return setPasteCfg(patch); },
         splitText,
+        chunkEnd,
         findComposer,
+        diagnose,
         effChunk: pasteChunk,
     };
 
