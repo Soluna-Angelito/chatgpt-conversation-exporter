@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Long Paste Control — offline test harness</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+         background:#212121; color:#ececec; padding:20px 24px 140px; }
+  h1 { font-size:17px; margin:0 0 4px; }
+  .sub { color:#9a9a9a; font-size:12px; }
+  .card { background:#2f2f2f; border:1px solid #4a4a4a; border-radius:12px; padding:14px 16px; margin:14px 0; }
+  .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:#9a9a9a; margin:0 0 10px; }
+  button { background:#424242; color:#ececec; border:1px solid #565656; border-radius:7px;
+           padding:6px 11px; font:inherit; font-size:12px; cursor:pointer; margin:0 6px 6px 0; }
+  button:hover { background:#4f4f4f; }
+  button.on { background:#10a37f; border-color:#10a37f; color:#fff; }
+  button.run { background:#10a37f; border-color:#10a37f; color:#fff; font-weight:600; }
+  form.group\/composer { background:#303030; border:1px solid #4a4a4a; border-radius:14px; padding:10px 12px; }
+  #prompt-textarea { min-height:80px; max-height:220px; overflow:auto; outline:none;
+                     white-space:pre-wrap; word-break:break-word; font-size:13px; }
+  #prompt-textarea:empty::before { content:"Message ChatGPT…"; color:#7a7a7a; }
+  #attachments { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .chip { background:#424242; border:1px solid #565656; border-radius:8px; padding:4px 9px; font-size:11px; }
+  .chip b { color:#f59e0b; }
+  table { border-collapse:collapse; width:100%; font-size:12px; }
+  th { text-align:left; color:#9a9a9a; font-weight:600; padding:4px 10px 6px 0; border-bottom:1px solid #4a4a4a; }
+  td { padding:3px 10px 3px 0; vertical-align:top; border-bottom:1px solid #3a3a3a; }
+  .pass { color:#10a37f; font-weight:700; }
+  .fail { color:#ef4444; font-weight:700; }
+  .dim { color:#8a8a8a; }
+  code { background:#1c1c1c; border-radius:4px; padding:1px 5px; font-size:11px; }
+  textarea { width:100%; background:#1c1c1c; color:#8a8a8a; border:1px solid #4a4a4a;
+             border-radius:8px; font:11px/1.4 ui-monospace,monospace; padding:6px; }
+  #log { font:11px/1.5 ui-monospace,monospace; white-space:pre-wrap; max-height:200px;
+         overflow:auto; color:#b9b9b9; }
+  #summary { font-size:13px; font-weight:700; margin-bottom:10px; }
+</style>
+</head>
+<body>
+
+<h1>ChatGPT Long Paste Control — offline test harness</h1>
+<div class="sub">
+  A stand-in for the ChatGPT composer: a ProseMirror-shaped <code>contenteditable</code> inside a
+  <code>&lt;form&gt;</code>, plus a capture-phase handler on the app root that turns any single paste of
+  10,000+ UTF-16 units into a “Pasted text” attachment — the behaviour the userscript has to be able
+  to switch off. The real <code>.user.js</code> is loaded unmodified and drives itself.
+</div>
+
+<div class="card">
+  <h2>verification matrix</h2>
+  <button id="run" class="run">▶ Run all cases</button>
+  <button id="clear">Clear</button>
+  <span class="sub" id="running"></span>
+  <div id="summary" style="margin-top:10px"></div>
+  <table id="results"><thead><tr>
+    <th style="width:26px">#</th><th>case</th><th style="width:56px">mode</th><th style="width:120px">expected</th>
+    <th style="width:170px">observed</th><th style="width:56px">result</th>
+  </tr></thead><tbody></tbody></table>
+</div>
+
+<div class="card">
+  <h2>mock composer — for a manual, genuinely trusted Ctrl+V</h2>
+  <div id="root">
+    <main>
+      <form class="group/composer">
+        <div class="composer-inner">
+          <div id="prompt-textarea" class="ProseMirror" contenteditable="true"
+               role="textbox" aria-multiline="true" data-virtualkeyboard="true"></div>
+        </div>
+        <div id="attachments"></div>
+      </form>
+    </main>
+  </div>
+  <div style="margin-top:10px">
+    <span class="sub">mode:</span> <span id="modes"></span>
+    <span class="sub">copy payload → clipboard:</span> <span id="payloads"></span>
+  </div>
+  <div class="sub" style="margin-top:6px">
+    An edit-message field, which the script must never touch:
+    <textarea id="editfield" style="height:32px;color:#ececec;margin-top:4px"
+              placeholder="Edit message (native textarea)"></textarea>
+  </div>
+  <table style="margin-top:10px">
+    <tr><td class="dim" style="width:190px">composer length</td><td id="r-edit">0</td></tr>
+    <tr><td class="dim">exact reconstruction</td><td id="r-match">—</td></tr>
+    <tr><td class="dim">attachments</td><td id="r-att">0</td></tr>
+    <tr><td class="dim">chunks delivered</td><td id="r-chunks">0</td></tr>
+  </table>
+</div>
+
+<div class="card">
+  <h2>log</h2>
+  <div id="log"></div>
+</div>
+
+<script>
+/* ══════════════════════════════════════════════════════════════════════
+   1 · Mock ChatGPT
+   ══════════════════════════════════════════════════════════════════════ */
+const DEFAULT_THRESHOLD = 10000;
+let mockThreshold = DEFAULT_THRESHOLD;
+
+let editor = document.getElementById("prompt-textarea");
+const root      = document.getElementById("root");
+const attBox    = document.getElementById("attachments");
+const logBox    = document.getElementById("log");
+const editfield = document.getElementById("editfield");
+
+const stats = { seen: 0, attachments: 0, chunks: [], replayed: 0, originals: 0 };
+let verbose = true;
+
+function log(msg) { logBox.textContent += msg + "\n"; logBox.scrollTop = logBox.scrollHeight; }
+function vlog(msg) { if (verbose) log(msg); }
+
+/* The app-root capture listener. React installs onPasteCapture on its root
+   container, above the composer form — which is exactly why a window-level
+   capture listener can pre-empt it. */
+root.addEventListener("paste", e => {
+  stats.seen++;
+  const dt = e.clipboardData;
+  if (!dt) return;
+  if (dt.files && dt.files.length) return;          // files take the upload path
+  const text = dt.getData("text/plain");
+  if (!text) return;
+  vlog(`    ChatGPT handler saw ${text.length} units`);
+  if (text.length >= mockThreshold) {
+    e.preventDefault();
+    e.stopPropagation();                            // ProseMirror never sees it
+    stats.attachments++;
+    const chip = document.createElement("div");
+    chip.className = "chip";
+    chip.innerHTML = `<b>Pasted text</b> · ${text.length.toLocaleString()} chars`;
+    attBox.appendChild(chip);
+    vlog("    → converted to an attachment");
+    renderManual();
+  }
+}, true);
+
+/* How the mock editor behaves — the three ways a real editor can differ:
+     normal   — inserts synchronously, like ProseMirror usually does
+     deferred — accepts the paste but flushes the DOM several frames later,
+                the way a React-scheduled update can
+     reject   — ignores synthetic paste events entirely                    */
+let editorMode = "normal";
+
+/* ProseMirror-ish editor handler: inserts text/plain at the caret. */
+function onEditorPaste(e) {
+  const node = e.currentTarget;
+  const dt = e.clipboardData;
+  if (!dt) return;
+  const text = dt.getData("text/plain");
+  if (!text) return;
+  if (editorMode === "reject") return;          // no preventDefault: nothing happens
+  e.preventDefault();
+  const commit = () => {
+    insertAtCaret(node, text);
+    stats.chunks.push(text.length);
+    vlog(`    editor inserted ${text.length} units`);
+    renderManual();
+  };
+  if (editorMode === "deferred") setTimeout(commit, 420);
+  else commit();
+}
+function attachEditor(node) { node.addEventListener("paste", onEditorPaste); }
+attachEditor(editor);
+
+function insertAtCaret(node, text) {
+  const sel = window.getSelection();
+  let range;
+  if (sel && sel.rangeCount && node.contains(sel.anchorNode)) range = sel.getRangeAt(0);
+  else { range = document.createRange(); range.selectNodeContents(node); range.collapse(false); }
+  range.deleteContents();
+  range.insertNode(document.createTextNode(text));
+  node.normalize();
+  const end = document.createRange();
+  end.selectNodeContents(node);
+  end.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(end);
+}
+
+function resetAll() {
+  editor.textContent = "";
+  attBox.innerHTML = "";
+  stats.seen = 0; stats.attachments = 0; stats.chunks = [];
+  stats.replayed = 0; stats.originals = 0;
+  renderManual();
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   2 · Payloads
+   ══════════════════════════════════════════════════════════════════════ */
+const PAYLOADS = {
+  "ascii 9,999":        () => "a".repeat(9999),
+  "ascii 10,000":       () => "a".repeat(10000),
+  "ascii 20,000":       () => "The quick brown fox. ".repeat(1000).slice(0, 20000),
+  "ascii 6,000":        () => "b".repeat(6000),
+  "korean 9,999":       () => "가".repeat(9999),
+  "korean 12,000":      () => "가나다라마".repeat(2400),
+  "emoji 4,999 glyphs": () => "😀".repeat(4999),
+  "emoji 6,000 glyphs": () => "😀".repeat(6000),
+  "multiline 60k":      () => Array.from({length:1200},(_,i)=>`Line ${i}: ${"lorem ipsum dolor ".repeat(2)}`).join("\n"),
+  "paragraphs 40k":     () => Array.from({length:400},(_,i)=>`Para ${i}. ${"sentence words here ".repeat(5)}`).join("\n\n"),
+  "no-break 40k":       () => "z".repeat(40000),
+  "mixed 30k":          () => "한글 abc 😀 \n".repeat(2500),
+  "200k stress":        () => "lorem ipsum dolor sit amet ".repeat(7500),
+};
+
+/* ══════════════════════════════════════════════════════════════════════
+   3 · Simulated paste
+   -----------------------------------------------------------------------
+   A synthetic ClipboardEvent carrying a real DataTransfer. The only
+   difference from a genuine Ctrl+V is `isTrusted` (unforgeable) and the
+   absence of the browser's native paste default action — and neither
+   ChatGPT nor ProseMirror uses that default action, both call
+   preventDefault() and insert the text themselves. Use the manual controls
+   further down for an end-to-end run with the real clipboard.
+   ══════════════════════════════════════════════════════════════════════ */
+function firePaste(target, { text, html, file } = {}) {
+  const dt = new DataTransfer();
+  if (text != null) dt.setData("text/plain", text);
+  if (html != null) dt.setData("text/html", html);
+  if (file) dt.items.add(file);
+  const ev = new ClipboardEvent("paste", {
+    clipboardData: dt, bubbles: true, cancelable: true, composed: true,
+  });
+  target.dispatchEvent(ev);
+  return ev;
+}
+
+function fireCtrlV({ alt = false } = {}) {
+  window.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "v", code: "KeyV", ctrlKey: true, altKey: alt, bubbles: true, cancelable: true,
+  }));
+}
+
+function focusComposerEnd() {
+  editor.focus();
+  const sel = window.getSelection();
+  const r = document.createRange();
+  r.selectNodeContents(editor);
+  r.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+/* A draft already in the composer: `keep` stays, `selected` is highlighted
+   and is what the paste replaces. */
+function prefillComposer(keep, selected) {
+  editor.textContent = keep + selected;
+  editor.focus();
+  const node = editor.firstChild;
+  const r = document.createRange();
+  r.setStart(node, keep.length);
+  r.setEnd(node, node.length);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+/* Wait until the composer stops growing. `stableMs` has to exceed the mock
+   editor's flush delay, or a deferred insert looks like the end of the run. */
+function settle(timeout = 40000, stableMs = 200) {
+  return new Promise(resolve => {
+    let last = -1, stable = 0;
+    const need = Math.ceil(stableMs / 25);
+    const t0 = Date.now();
+    const tick = () => {
+      /* A quiet composer is not the same as a finished replay — while the
+         script probes a chunk size the length can sit still for seconds.
+         Ask the script whether it is still working. (Older builds don't
+         expose this, and simply fall back to the quiescence check.)      */
+      const busy = !!(S() && S().busy);
+      const n = editor.textContent.length;
+      if (n === last) stable++; else { stable = 0; last = n; }
+      if ((!busy && stable >= need) || Date.now() - t0 > timeout) resolve();
+      else setTimeout(tick, 25);
+    };
+    setTimeout(tick, 25);
+  });
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   4 · Verification matrix
+   ══════════════════════════════════════════════════════════════════════ */
+const S = () => window.__clpc__;
+
+const INLINE  = { kind: "inline",  label: "inline, exact" };
+const ATTACH  = { kind: "attach",  label: "attachment" };
+const IGNORED = { kind: "ignored", label: "not intercepted" };
+/* recovered: the text still lands in full, after the replay notices the
+   mechanism changed and re-calibrates itself */
+const INLINE_ADAPTED  = { kind: "adapted",  label: "recovers, smaller chunks" };
+const INLINE_FALLBACK = { kind: "fallback", label: "recovers via insertText" };
+
+const CASES = [
+  /* ── ChatGPT's own behaviour, reproduced untouched in native mode ── */
+  { name: "ascii 9,999 (under threshold)", mode: "native", payload: "ascii 9,999",  expect: INLINE },
+  { name: "ascii 10,000 (at threshold)",   mode: "native", payload: "ascii 10,000", expect: ATTACH },
+  { name: "ascii 20,000",                  mode: "native", payload: "ascii 20,000", expect: ATTACH },
+  { name: "korean 9,999",                  mode: "native", payload: "korean 9,999", expect: INLINE },
+  { name: "emoji 4,999 (9,998 units)",     mode: "native", payload: "emoji 4,999 glyphs", expect: INLINE },
+  { name: "emoji 6,000 (12,000 units)",    mode: "native", payload: "emoji 6,000 glyphs", expect: ATTACH },
+  { name: "two separate 6,000 pastes",     mode: "native", payload: "ascii 6,000", twice: true, expect: INLINE },
+
+  /* ── feature switched off: everything stays inline, byte-exact ── */
+  { name: "ascii 9,999",                   mode: "inline", payload: "ascii 9,999",  expect: INLINE },
+  { name: "ascii 10,000",                  mode: "inline", payload: "ascii 10,000", expect: INLINE },
+  { name: "ascii 20,000",                  mode: "inline", payload: "ascii 20,000", expect: INLINE },
+  { name: "korean 12,000",                 mode: "inline", payload: "korean 12,000", expect: INLINE },
+  { name: "emoji 6,000 (surrogate pairs)", mode: "inline", payload: "emoji 6,000 glyphs", expect: INLINE },
+  { name: "multiline 60k",                 mode: "inline", payload: "multiline 60k", expect: INLINE },
+  { name: "paragraphs 40k",                mode: "inline", payload: "paragraphs 40k", expect: INLINE },
+  { name: "no-break 40k (one long word)",  mode: "inline", payload: "no-break 40k", expect: INLINE },
+  { name: "mixed script 30k",              mode: "inline", payload: "mixed 30k",    expect: INLINE },
+  { name: "200k stress",                   mode: "inline", payload: "200k stress",  expect: INLINE },
+  { name: "rich clipboard (html + text)",  mode: "inline", payload: "ascii 20,000", html: true, expect: INLINE },
+
+  /* ── things the script must keep its hands off ── */
+  { name: "image on the clipboard",        mode: "inline", payload: null, file: true, expect: IGNORED },
+  { name: "long text + file together",     mode: "inline", payload: "ascii 20,000", file: true, expect: IGNORED },
+  { name: "long paste in edit textarea",   mode: "inline", payload: "ascii 20,000", target: "edit", expect: IGNORED },
+
+  /* ── per-paste decisions ── */
+  { name: "Alt+Ctrl+V inverts inline→native", mode: "inline", payload: "ascii 20,000", alt: true, expect: ATTACH },
+  { name: "Alt+Ctrl+V inverts native→inline", mode: "native", payload: "ascii 20,000", alt: true, expect: INLINE },
+  { name: "ask → keep inline",             mode: "ask", payload: "ascii 20,000", confirm: true,  expect: INLINE },
+  { name: "ask → let ChatGPT attach",      mode: "ask", payload: "ascii 20,000", confirm: false, expect: ATTACH },
+
+  /* ── settings ── */
+  { name: "inline cap 15,000 hands back",  mode: "inline", payload: "ascii 20,000",
+    settings: { maxInline: 15000 }, expect: ATTACH },
+  { name: "threshold lowered to 5,000",    mode: "inline", payload: "ascii 6,000",
+    settings: { threshold: 5000, chunkSize: 4000 }, mockThreshold: 5000, expect: INLINE },
+  { name: "composer replaced mid-replay",  mode: "inline", payload: "200k stress",
+    rerender: true, expect: INLINE },
+
+  /* ── regressions: the three ways the replay can be told "no" ──
+     Every one of these used to surface as "Inline paste failed".        */
+  { name: "editor flushes several frames late", mode: "inline", payload: "ascii 20,000",
+    editorMode: "deferred", stableMs: 900, expect: INLINE },
+  { name: "ChatGPT limit drops below our chunk size", mode: "inline", payload: "ascii 20,000",
+    mockThreshold: 5000, expect: INLINE_ADAPTED },
+  { name: "synthetic pastes stop working entirely", mode: "inline", payload: "ascii 20,000",
+    editorMode: "reject", expect: INLINE_FALLBACK },
+
+  /* ── pasting over a selection: the composer can shrink or stay the same
+     length although the paste worked. This used to insert the first chunk
+     twice and lower the chunk size for good.                            */
+  { name: "replace a selected 20,000 draft", mode: "inline", payload: "ascii 20,000",
+    prefill: { selected: () => "x".repeat(20000) }, expect: INLINE },
+  { name: "replace a selection exactly one chunk long", mode: "inline", payload: "no-break 40k",
+    prefill: { selected: () => "x".repeat(9000) }, expect: INLINE },
+  { name: "replace part of a draft, keep the rest", mode: "inline", payload: "ascii 20,000",
+    prefill: { keep: "KEEP THIS ", selected: () => "x".repeat(15000) }, expect: INLINE },
+  { name: "re-paste over an identical first chunk", mode: "inline", payload: "ascii 20,000",
+    prefill: { selected: t => S().splitText(t, 9000)[0] }, expect: INLINE },
+  { name: "replace a selection, editor flushes late", mode: "inline", payload: "ascii 20,000",
+    prefill: { selected: () => "x".repeat(20000) }, editorMode: "deferred", stableMs: 900, expect: INLINE },
+  { name: "replace a selection after the limit dropped", mode: "inline", payload: "ascii 20,000",
+    prefill: { selected: () => "x".repeat(20000) }, mockThreshold: 5000, expect: INLINE_ADAPTED },
+];
+
+async function runCase(c) {
+  resetAll();
+  const before = S().settings;
+  S().set(Object.assign(
+    { mode: c.mode, threshold: DEFAULT_THRESHOLD, chunkSize: 9000, maxInline: 0, toasts: false },
+    c.settings || {}));
+  mockThreshold = c.mockThreshold || DEFAULT_THRESHOLD;
+  editorMode = c.editorMode || "normal";
+
+  const text = c.payload ? PAYLOADS[c.payload]() : null;
+  const target = c.target === "edit" ? editfield : editor;
+  if (target === editor) focusComposerEnd(); else editfield.focus();
+  const keep = c.prefill?.keep || "";
+  if (c.prefill) prefillComposer(keep, c.prefill.selected(text));
+  const sizeBefore = S().settings.chunkSize;
+
+  const realConfirm = window.confirm;
+  if (c.confirm !== undefined) window.confirm = () => c.confirm;
+
+  let ev;
+  try {
+    const opts = {};
+    if (text != null) opts.text = text;
+    if (c.html) opts.html = "<p>" + text.slice(0, 50) + "…</p>";
+    if (c.file) opts.file = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+
+    fireCtrlV({ alt: !!c.alt });
+    ev = firePaste(target, opts);
+
+    if (c.rerender) {
+      /* Swap the composer for a fresh node mid-replay: the script has to
+         re-acquire it through its selector instead of dying. */
+      setTimeout(() => {
+        const clone = editor.cloneNode(true);
+        editor.replaceWith(clone);
+        attachEditor(clone);
+        editor = clone;
+        vlog("    composer node replaced");
+      }, 120);
+    }
+
+    await settle(40000, c.stableMs || 200);
+    if (c.twice) { focusComposerEnd(); firePaste(editor, { text }); await settle(); }
+  } finally {
+    window.confirm = realConfirm;
+    mockThreshold = DEFAULT_THRESHOLD;
+    editorMode = "normal";
+  }
+
+  const after = S().settings;          // capture before the restore below
+  const got = editor.textContent;
+  const expectedText = c.twice ? text + text : c.prefill ? keep + text : text;
+  let observed, ok;
+
+  if (c.expect.kind === "inline") {
+    ok = stats.attachments === 0 && got === expectedText && after.chunkSize === sizeBefore;
+    observed = stats.attachments ? "attachment"
+      : after.chunkSize !== sizeBefore ? `${got.length}/${expectedText.length} chars, chunk size fell to ${after.chunkSize}`
+      : got === expectedText ? `exact, ${stats.chunks.length} chunk${stats.chunks.length === 1 ? "" : "s"}`
+      : `${got.length}/${expectedText.length} chars`;
+  } else if (c.expect.kind === "attach") {
+    ok = stats.attachments === 1 && got.length === 0 && stats.replayed === 0;
+    observed = stats.replayed ? `replayed ${stats.replayed} chunks`
+      : stats.attachments === 1 && !got.length ? "attachment"
+      : stats.attachments ? `attachment + ${got.length} inline` : `inline ${got.length}`;
+  } else if (c.expect.kind === "adapted") {
+    /* The oversized probe chunk is lost to an attachment — that is the cost
+       of discovering the limit moved — but the text itself must still arrive
+       in full, and the new chunk size must be remembered. */
+    ok = got === expectedText && after.chunkSize < 9000;
+    observed = got !== expectedText ? `${got.length}/${expectedText.length} chars`
+      : after.chunkSize < 9000 ? `exact, chunk size now ${after.chunkSize}`
+      : "exact but chunk size not learned";
+  } else if (c.expect.kind === "fallback") {
+    ok = got === expectedText && after.strategy === "insertText" && stats.attachments === 0;
+    observed = got !== expectedText ? `${got.length}/${expectedText.length} chars`
+      : after.strategy === "insertText" ? "exact via insertText"
+      : "exact but strategy not learned";
+  } else {
+    /* "not intercepted" means the userscript never took the event away:
+       the original reached the probe listener and no replay chunk was fired.
+       Whatever ChatGPT then does with it is ChatGPT's business.            */
+    ok = stats.replayed === 0 && stats.originals === 1;
+    observed = stats.replayed ? `INTERCEPTED (${stats.replayed} chunks)`
+             : stats.originals === 1 ? "left to ChatGPT" : "original swallowed";
+    void ev;
+  }
+
+  S().set(before);
+  return { ok, observed };
+}
+
+document.getElementById("run").onclick = async () => {
+  const tbody = document.querySelector("#results tbody");
+  tbody.innerHTML = "";
+  logBox.textContent = "";
+  verbose = false;
+  document.getElementById("running").textContent = "running…";
+  let pass = 0, fail = 0;
+  const t0 = performance.now();
+
+  for (let i = 0; i < CASES.length; i++) {
+    const c = CASES[i];
+    let r;
+    try { r = await runCase(c); }
+    catch (err) { r = { ok: false, observed: "threw: " + err.message }; }
+    r.ok ? pass++ : fail++;
+    const tr = document.createElement("tr");
+    tr.innerHTML =
+      `<td class="dim">${i + 1}</td><td>${c.name}</td><td class="dim">${c.mode}</td>` +
+      `<td class="dim">${c.expect.label}</td><td>${r.observed}</td>` +
+      `<td class="${r.ok ? "pass" : "fail"}">${r.ok ? "PASS" : "FAIL"}</td>`;
+    tbody.appendChild(tr);
+    log(`${r.ok ? "PASS" : "FAIL"}  [${c.mode}] ${c.name} → ${r.observed}`);
+    await new Promise(res => setTimeout(res, 10));
+  }
+
+  verbose = true;
+  const ms = Math.round(performance.now() - t0);
+  document.getElementById("running").textContent = "";
+  const s = document.getElementById("summary");
+  s.className = fail ? "fail" : "pass";
+  s.textContent = `${pass} passed, ${fail} failed · ${CASES.length} cases in ${ms} ms`;
+  resetAll();
+  window.__matrix__ = { pass, fail, total: CASES.length, ms,
+    rows: [...tbody.rows].map(r => [...r.cells].map(c => c.textContent)) };
+};
+
+document.getElementById("clear").onclick = () => {
+  resetAll();
+  logBox.textContent = "";
+  document.querySelector("#results tbody").innerHTML = "";
+  document.getElementById("summary").textContent = "";
+};
+
+/* ══════════════════════════════════════════════════════════════════════
+   5 · Manual controls (real clipboard, real Ctrl+V)
+   ══════════════════════════════════════════════════════════════════════ */
+let manualPayload = "";
+const payBox = document.getElementById("payloads");
+for (const name of ["ascii 9,999", "ascii 20,000", "korean 12,000", "emoji 6,000 glyphs", "multiline 60k"]) {
+  const b = document.createElement("button");
+  b.textContent = name;
+  b.onclick = () => {
+    manualPayload = PAYLOADS[name]();
+    [...payBox.children].forEach(c => c.classList.remove("on"));
+    b.classList.add("on");
+    const ta = document.createElement("textarea");
+    ta.value = manualPayload;
+    ta.style.cssText = "position:fixed;opacity:0;top:0;left:0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    resetAll();
+    focusComposerEnd();
+    log(`clipboard ← ${name} (${manualPayload.length.toLocaleString()} units), copy=${ok}. Now press Ctrl+V in the composer.`);
+  };
+  payBox.appendChild(b);
+}
+
+const modeBox = document.getElementById("modes");
+function renderModes() {
+  modeBox.innerHTML = "";
+  const cur = S() ? S().settings.mode : "?";
+  for (const m of ["native", "inline", "ask"]) {
+    const b = document.createElement("button");
+    b.textContent = m;
+    if (m === cur) b.classList.add("on");
+    b.onclick = () => { S().set({ mode: m }); log(`mode → ${m}`); renderModes(); };
+    modeBox.appendChild(b);
+  }
+}
+
+function renderManual() {
+  const txt = editor.textContent;
+  document.getElementById("r-edit").textContent = txt.length.toLocaleString();
+  const el = document.getElementById("r-match");
+  if (!manualPayload) { el.textContent = "—"; el.className = ""; }
+  else if (txt === manualPayload) { el.textContent = "PASS — identical"; el.className = "pass"; }
+  else { el.textContent = txt.length ? `${txt.length}/${manualPayload.length}` : "empty"; el.className = "fail"; }
+  document.getElementById("r-att").textContent = stats.attachments;
+  document.getElementById("r-chunks").textContent = stats.chunks.length
+    ? `${stats.chunks.length} → [${stats.chunks.slice(0, 12).join(", ")}${stats.chunks.length > 12 ? ", …" : ""}]`
+    : "0";
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   6 · Load the real userscript with GM shims
+   ══════════════════════════════════════════════════════════════════════ */
+const gmStore = new Map();
+window.unsafeWindow = window;
+window.GM_getValue = (k, d) => (gmStore.has(k) ? gmStore.get(k) : d);
+window.GM_setValue = (k, v) => gmStore.set(k, v);
+window.GM_registerMenuCommand = label => label;
+window.GM_unregisterMenuCommand = () => {};
+
+const SCRIPT_URL = new URLSearchParams(location.search).get("script")
+  || "ChatGPT Long Paste Control.user.js";
+
+/* fetch() is blocked on file:// URLs, but a same-directory <script src> is not,
+   so the harness works both from a local web server and by double-clicking. */
+function loadUserscript(url) {
+  return fetch(url)
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.text(); })
+    .then(src => { (0, eval)(src); })
+    .catch(() => new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = url;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error("could not load " + url));
+      document.head.appendChild(s);
+    }));
+}
+
+loadUserscript(SCRIPT_URL).then(() => {
+  if (!window.__clpc__) throw new Error("the script did not expose its test hook");
+
+  /* Probe listener, deliberately registered AFTER the userscript's own window
+     capture listener: when the script intercepts a paste it calls
+     stopImmediatePropagation(), so the original never reaches this probe.
+     That makes "did the script take this event?" directly observable. */
+  window.addEventListener("paste", e => {
+    /* both builds tag their replay events; the names differ per script */
+    if (e.__clpc_replay__ || e.__cce_replay__) stats.replayed++; else stats.originals++;
+  }, true);
+
+  log(`loaded ${SCRIPT_URL} → v${window.__clpc__.version}`);
+  renderModes();
+  renderManual();
+}).catch(err => log("failed to load userscript: " + err));
+</script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         ChatGPT Conversation Exporter
 // @namespace    chatgpt.conversation.exporter
-// @version      2.4.1
+// @version      2.6.1
 // @description  Capture and export ChatGPT conversations in multiple formats (Raw JSON, Clean JSON, Markdown) with an in-page UI panel — plus a switch for ChatGPT's "long paste becomes a file attachment" behaviour.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -20,12 +20,12 @@
 
     const w = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
 
-    const BOOT = "__cce_boot_v241__";
+    const BOOT = "__cce_boot_v261__";
     if (w[BOOT]) return;
     w[BOOT] = true;
 
     const SCRIPT_NAME = "ChatGPT Exporter";
-    const VERSION = "2.4.1";
+    const VERSION = "2.6.1";
 
     /* =================================================================
        State — keyed by conversation ID so we survive SPA navigations
@@ -39,6 +39,70 @@
     function setIncludeThinking(v) {
         includeThinking = v;
         try { localStorage.setItem("__cce_think__", v ? "1" : "0"); } catch {}
+    }
+
+    /* Capture diagnostics. Off by default. Logs request paths and the
+       *shape* of a JSON payload (top-level keys) — never message content. */
+    let captureDebug = false;
+    try { captureDebug = localStorage.getItem("__cce_capdbg__") === "1"; } catch {}
+    function setCaptureDebug(v) {
+        captureDebug = v;
+        try { localStorage.setItem("__cce_capdbg__", v ? "1" : "0"); } catch {}
+        refreshMenu();
+        if (v) reportEnvironment();
+    }
+    function capLog(...a) { if (captureDebug) console.log(`[${SCRIPT_NAME}/capture]`, ...a); }
+
+    /* Notes that print even with diagnostics off, for the first handful of
+       conversation responses only. Shapes and status codes, never content. */
+    let capNoteBudget = 5;
+    function capNote(...a) {
+        if (captureDebug) { capLog(...a); return; }
+        if (capNoteBudget <= 0) return;
+        capNoteBudget--;
+        console.log(`[${SCRIPT_NAME}/capture]`, ...a,
+            capNoteBudget ? "" : "(further notes silenced; enable Capture diagnostics for all of them)");
+    }
+
+    /* How many payloads actually reached store(), as opposed to how many
+       requests the wrappers merely saw go by. */
+    let storeCalls = 0;
+
+    /* Which copies of this script are live on the page, and who owns the
+       network hooks. A second, older installation is the usual reason
+       capture goes quiet: it can claim the hooks before this one runs. */
+    function reportEnvironment() {
+        const instances = Object.keys(w).filter(k => /^__cce_boot_/.test(k));
+        const report = {
+            thisVersion: VERSION,
+            exporterInstancesOnPage: instances,
+            fetchHookOwner: w.__cce_fetch_hook__ || null,
+            xhrHookOwner: w.__cce_xhr_hook__ || null,
+            /* installed-and-still-live, which is the part that matters */
+            fetchHookLive: fetchHookLive(),
+            xhrHookLive: xhrHookLive(),
+            conversationRequestsSeenByHooks: seenByHook.size,
+            payloadsThatReachedStore: storeCalls,
+            conversationRequestsSeenByBrowser: seenByTiming.size,
+            /* empty here means this script cannot see the page's JS globals,
+               i.e. it is running in an isolated world and patching fetch
+               could never have affected the page */
+            pageWorldGlobals: ["__NEXT_DATA__", "next", "__remixContext", "webpackChunk_N_E", "__oai_SSR_HTML"]
+                .filter(k => { try { return k in w; } catch { return false; } }),
+            pageConversationId: currentConvId(),
+            captured: captures.size,
+            /* names only — values (the bearer token among them) never print */
+            apiHeadersSeen: apiHeaders ? Object.keys(apiHeaders) : null,
+            apiHeadersFromConversationRequest: apiHeadersFromConversation,
+            unrecognisedConversationRequests: [...unrecognised],
+        };
+        console.log(`[${SCRIPT_NAME}/capture] environment`, report);
+        if (instances.length > 1) {
+            console.warn(`[${SCRIPT_NAME}] More than one copy of the exporter is `
+                + `installed (${instances.join(", ")}). Disable the older one in `
+                + `Tampermonkey — two copies fight over the network hooks.`);
+        }
+        return report;
     }
 
     /* #################################################################
@@ -285,10 +349,37 @@
     function deliverChunk(el, text, strategy) {
         if (strategy === "insertText") return insertViaExecCommand(el, text);
         el.dispatchEvent(makePasteEvent(text));
-        return true;   // dispatch reports nothing; growth is measured separately
+        return true;   // dispatch reports nothing; landing is checked separately
     }
 
-    /* Wait for the composer to actually grow.
+    /* How much of the composer's text the paste is about to replace. */
+    function selectedLength(el) {
+        try {
+            const sel = w.getSelection();
+            if (!sel || !sel.rangeCount || sel.isCollapsed) return 0;
+            const range = sel.getRangeAt(0);
+            return el.contains(range.commonAncestorContainer) ? range.toString().length : 0;
+        } catch { return 0; }
+    }
+
+    const squash = s => s.replace(/\s+/g, "");
+
+    /* Did the chunk arrive? With nothing selected that means "the text got
+       longer". A paste over a selection replaces it, so the text can end up
+       the same length or shorter and still have landed: measure against what
+       would be left if the selection had merely been deleted. Comparing with
+       the old length instead used to read a working replacement as a failure
+       and deliver the beginning of the text a second time. */
+    function chunkLanded(el, before, chunk) {
+        const now = el.textContent;
+        if (now !== before.text) return now.length > before.text.length - before.selected;
+        // Replacing a selection with the very same text changes nothing but
+        // the selection itself.
+        return before.selected > 0 && selectedLength(el) === 0
+            && squash(now).includes(squash(chunk));
+    }
+
+    /* Wait for a delivered chunk to show up in the composer.
 
        This used to be a single requestAnimationFrame, and that was the bug: a
        synthetic event dispatched from a microtask is not a discrete user
@@ -296,13 +387,12 @@
        inline. One frame later the text may genuinely not be there yet — and
        the old code called that a failure and aborted a paste that was about
        to succeed. Poll patiently instead. */
-    function waitForGrowth(el, baseline, timeoutMs) {
+    function waitForLanding(el, before, chunk, timeoutMs) {
         return new Promise(resolve => {
             const t0 = Date.now();
             const poll = () => {
-                let len;
-                try { len = el.textContent.length; } catch { return resolve(false); }
-                if (len > baseline) return resolve(true);
+                try { if (chunkLanded(el, before, chunk)) return resolve(true); }
+                catch { return resolve(false); }
                 if (!el.isConnected) return resolve(false);
                 if (Date.now() - t0 >= timeoutMs) return resolve(false);
                 setTimeout(poll, 40);
@@ -362,11 +452,12 @@
                 if (!el) throw new Error("the composer went away during the replay");
                 const step = ladder[s];
                 const end = chunkEnd(text, 0, step.size);
-                const base = el.textContent.length;
-                deliverChunk(el, text.slice(0, end), step.strategy);
+                const chunk = text.slice(0, end);
+                const before = { text: el.textContent, selected: selectedLength(el) };
+                deliverChunk(el, chunk, step.strategy);
                 // Generous on the first attempt: a slow flush must never be
                 // mistaken for a broken one.
-                if (await waitForGrowth(el, base, s === 0 ? 1500 : 800)) {
+                if (await waitForLanding(el, before, chunk, s === 0 ? 1500 : 800)) {
                     landed = step;
                     pos = end;
                     break;
@@ -567,66 +658,436 @@
         return m ? m[1] : null;
     }
 
+    /* ChatGPT renamed this endpoint from the singular /conversation/<id> to
+       the plural /conversations/<id>, so accept both spellings. Query strings
+       (?include_has_versions=true&num_turns=10) are not part of pathname and
+       need no handling here. */
+    /* Scrolling back loads older turns from a sub-resource, confirmed on
+       the live site:
+
+         /backend-api/conversations/<id>/messages?before=<cursor>&num_turns=10
+
+       Its body is just { messages, page_info, safe_urls, blocked_urls } — same
+       message objects, no title or current_node. Up to 2.5.0 only the bare
+       /conversations/<id> path matched, so every scrolled-in page was dropped
+       and the export stayed at the first ten turns however far you scrolled. */
     function apiConvId(raw) {
         const u = toUrl(raw);
         if (!u) return null;
-        const m = u.pathname.match(/^\/backend-api\/conversation\/([0-9a-f-]{36})$/i);
+        const m = u.pathname.match(/^\/backend-api\/conversations?\/([0-9a-f-]{36})(?:\/messages)?\/?$/i);
         return m ? m[1] : null;
+    }
+
+    function isMessagesPage(raw) {
+        const u = toUrl(raw);
+        return !!u && /\/messages\/?$/i.test(u.pathname);
+    }
+
+    /* The URL a fetch() call is for. fetch accepts a string, a Request, or
+       a URL object — and a URL has .href, not .url, so the old
+       `req?.url ?? ""` turned every fetch(new URL(...)) into "" and the
+       request went by unseen. Checked by shape, not instanceof, because the
+       page's Request/URL come from a different realm than ours. */
+    function reqUrl(req) {
+        if (typeof req === "string") return req;
+        if (!req) return "";
+        try {
+            if (typeof req.url === "string") return req.url;     // Request
+            if (typeof req.href === "string") return req.href;   // URL
+            return String(req);
+        } catch { return ""; }
+    }
+
+    /* A response to `?before=<cursor>` is, by definition, the page that
+       comes before what we hold. That is a far better signal than guessing
+       from page_info, so pass it along. */
+    function isBeforePage(raw) {
+        const u = toUrl(raw);
+        try { return !!u && u.searchParams.has("before"); } catch { return false; }
     }
 
     /* =================================================================
        Validation & caching
        ================================================================= */
-    function isConversation(o) {
-        return o && typeof o === "object" && !Array.isArray(o)
-            && o.mapping && typeof o.mapping === "object"
+    /* Two payload shapes are in the wild:
+
+         legacy  { mapping: { <id>: { id, parent, children, message } }, current_node }
+         current { messages: [ <message>, … ], current_node, page_info }
+
+       In the current shape the array items are the message objects
+       themselves (the old mapping[id].message, plus an id), the server has
+       already flattened the active branch, and the array ends at
+       current_node. Everything downstream of linearize() works on message
+       objects, so supporting it is mostly a matter of not walking a tree
+       that is no longer there. */
+    function isMessageList(o) {
+        return !!o && Array.isArray(o.messages) && o.messages.length > 0;
+    }
+
+    function isMappingTree(o) {
+        return !!o && o.mapping && typeof o.mapping === "object"
             && Object.keys(o.mapping).length > 0;
     }
 
-    function store(rawUrl, json) {
-        const pageId = currentConvId();
-        const reqId = apiConvId(rawUrl);
-        if (!pageId || !reqId || reqId !== pageId) return;
-        if (!isConversation(json)) return;
+    function isConversation(o) {
+        return !!o && typeof o === "object" && !Array.isArray(o)
+            && (isMappingTree(o) || isMessageList(o));
+    }
 
-        captures.set(reqId, { id: reqId, url: String(rawUrl), ts: Date.now(), json });
-        console.log(`[${SCRIPT_NAME}] captured ${reqId}`);
+    /* Does the message chain from current_node reach a root, or does it run
+       off the end of a partly-loaded mapping?
+
+       ChatGPT now fetches a conversation a page of turns at a time
+       (?num_turns=10), so one response is often just the tail. linearize()
+       stops as soon as a parent is missing, which would quietly produce a
+       truncated export — this is what makes that visible. */
+    function chainStatus(json) {
+        const mapping = json && json.mapping;
+        const start = json && json.current_node;
+        if (!mapping || !start || !mapping[start]) return { complete: false, depth: 0 };
+
+        const seen = new Set();
+        let id = start, depth = 0;
+        while (id && mapping[id] && !seen.has(id)) {
+            seen.add(id);
+            depth++;
+            const parent = mapping[id].parent;
+            if (!parent) return { complete: true, depth };      // reached the root
+            if (!mapping[parent]) return { complete: false, depth };
+            id = parent;
+        }
+        return { complete: false, depth };
+    }
+
+    /* How much of the conversation we hold, for whichever shape arrived.
+       For the paged message list that is "have we seen the page that says
+       there is nothing before it", which has to persist across responses. */
+    function payloadStatus(json, prevReachedStart) {
+        if (isMessageList(json)) {
+            const reachedStart = prevReachedStart === true
+                || json.page_info?.has_previous_page === false;
+            return { complete: !!reachedStart, depth: json.messages.length,
+                     reachedStart: !!reachedStart, unit: "messages" };
+        }
+        const st = chainStatus(json);
+        return { complete: st.complete, depth: st.depth,
+                 reachedStart: st.complete, unit: "nodes" };
+    }
+
+    /* Merge a newly arrived page into what we already hold, preserving the
+       server's ordering. Pages extend backwards as you scroll up, so a page
+       that overlaps our head — or ends on a message we already have — goes
+       in front. */
+    function mergeMessageList(prevJson, json, olderHint) {
+        const merged = Object.assign({}, prevJson, json);   // newest metadata wins
+        const oldMsgs = Array.isArray(prevJson?.messages) ? prevJson.messages : [];
+        const newMsgs = Array.isArray(json.messages) ? json.messages : [];
+
+        if (!oldMsgs.length) { merged.messages = newMsgs.slice(); return merged; }
+
+        const have = new Set(oldMsgs.map(m => m && m.id));
+        const newIds = new Set(newMsgs.map(m => m && m.id));
+
+        /* A page that already contains everything we hold supersedes it —
+           take its ordering wholesale rather than trying to splice. */
+        if (oldMsgs.every(m => newIds.has(m && m.id))) {
+            merged.messages = newMsgs.slice();
+            return merged;
+        }
+
+        const fresh = newMsgs.filter(m => m && !have.has(m.id));
+        if (!fresh.length) { merged.messages = oldMsgs; return merged; }
+
+        const firstOld = oldMsgs[0] && oldMsgs[0].id;
+        const lastOld = oldMsgs[oldMsgs.length - 1] && oldMsgs[oldMsgs.length - 1].id;
+        const pi = json.page_info || {};
+
+        /* Which side does this page belong on? Overlap answers it outright;
+           otherwise has_next_page does — a page with something after it
+           cannot be the tail. */
+        let isOlderPage;
+        if (newIds.has(firstOld)) isOlderPage = true;
+        else if (newIds.has(lastOld)) isOlderPage = false;
+        else if (olderHint) isOlderPage = true;
+        else if (pi.has_next_page === true) isOlderPage = true;
+        else if (have.has(pi.end_cursor)) isOlderPage = true;
+        else isOlderPage = false;
+
+        merged.messages = isOlderPage ? fresh.concat(oldMsgs) : oldMsgs.concat(fresh);
+        return merged;
+    }
+
+    function store(rawUrl, json) {
+        storeCalls++;
+        const reqId = apiConvId(rawUrl);
+        if (!reqId) return;
+
+        /* Deliberately NOT gated on the address bar already naming this
+           conversation. During a client-side navigation the fetch can happen
+           before the pushState, and the previous version dropped the payload
+           on the floor when that raced the wrong way. Store it under the id
+           the response itself carries; active() does the matching, and
+           refreshFab() runs again on every navigation. */
+        if (!isConversation(json)) {
+            /* Keys only. If ChatGPT wraps the payload (say
+               { conversation: {...} }) this is the line that shows it. */
+            capNote("ignored — payload has no usable mapping. top-level keys:",
+                json && typeof json === "object" ? Object.keys(json).slice(0, 40) : typeof json,
+                "| mapping:", typeof (json && json.mapping),
+                "| current_node:", typeof (json && json.current_node));
+            return;
+        }
+
+        /* Accumulate rather than replace: successive responses carry different
+           slices of the same tree, so scrolling back through a long
+           conversation fills in what the first response left out. */
+        const prev = captures.get(reqId);
+
+        /* An older page can only extend a capture that already holds the
+           newest one. On its own it could read as "complete" (it is the page
+           with nothing before it) while missing everything after it. */
+        if (!prev && isMessagesPage(rawUrl)) {
+            capLog("older page arrived with no capture to extend — left to the export's backfill");
+            return;
+        }
+
+        let merged = json;
+        if (isMessageList(json)) {
+            merged = mergeMessageList(prev?.json, json, isBeforePage(rawUrl));
+        } else if (prev?.json?.mapping) {
+            merged = Object.assign({}, prev.json, json);
+            merged.mapping = Object.assign({}, prev.json.mapping, json.mapping);
+        }
+
+        const status = payloadStatus(merged, prev?.reachedStart);
+
+        /* Nothing new? Say nothing. More than one of our wrappers can end up
+           in the fetch chain once a page script has reassigned window.fetch,
+           and ChatGPT refetches a conversation on its own — neither deserves
+           a duplicate log line and toast. */
+        const sig = captureSig(merged, status);
+        if (prev && prev.sig === sig) return;
+
+        putCapture(reqId, rawUrl, merged, status, sig);
+
+        console.log(`[${SCRIPT_NAME}] captured ${reqId} — `
+            + `${status.depth} ${status.unit}, `
+            + (status.complete ? "complete" : "PARTIAL — the rest is fetched on export"));
+
+        if (reqId !== currentConvId()) {
+            /* Arrived before the address bar caught up, or a sidebar
+               prefetch. Either way it is banked; the navigation watcher
+               repaints the button when the URL settles. */
+            capLog("stored ahead of navigation — page is currently", currentConvId());
+            return;
+        }
         refreshFab();
-        toast("Conversation captured", "success");
+        repaintPanel();
+        /* Only the first capture of a conversation and the moment it becomes
+           complete are worth a toast; every scrolled-in page is not. */
+        if (!prev || (status.complete && !prev.complete)) {
+            toast(status.complete
+                ? "Conversation captured"
+                : `Captured the latest ${status.depth} messages — the rest is fetched when you export`,
+                status.complete ? "success" : "info");
+        }
+    }
+
+    function captureSig(json, status) {
+        return status.depth + ":" + json.current_node
+            + ":" + (json.update_time ?? "") + ":" + status.complete;
+    }
+
+    function putCapture(id, rawUrl, json, status, sig) {
+        captures.set(id, {
+            id, url: String(rawUrl), ts: Date.now(), sig,
+            json, complete: status.complete, depth: status.depth,
+            reachedStart: status.reachedStart,
+        });
+
+        /* A long session can touch many conversations; keep only a handful,
+           and never evict the one on screen. */
+        if (captures.size > 8) {
+            const here = currentConvId();
+            let oldestId = null, oldestTs = Infinity;
+            for (const [k, v] of captures) {
+                if (k !== here && v.ts < oldestTs) { oldestTs = v.ts; oldestId = k; }
+            }
+            if (oldestId) captures.delete(oldestId);
+        }
     }
 
     function active() {
         const id = currentConvId();
-        return id ? captures.get(id) ?? null : null;
+        const cap = id ? captures.get(id) ?? null : null;
+        /* An older copy of the script sharing __cce_captures__ writes entries
+           without the completeness fields; fill them in rather than treating
+           the capture as partial. */
+        if (cap && cap.complete === undefined) {
+            const st = payloadStatus(cap.json, undefined);
+            cap.complete = st.complete;
+            cap.depth = st.depth;
+        }
+        return cap;
     }
 
     /* =================================================================
        Network hooks — installed at document-start
-       ================================================================= */
-    (function hookFetch() {
-        if (w.__cce_fh__) return;
-        w.__cce_fh__ = true;
-        const orig = w.fetch;
-        if (typeof orig !== "function") return;
+       -----------------------------------------------------------------
+       Two things here are defensive rather than decorative:
 
-        w.fetch = function (...a) {
-            const p = orig.apply(this, a);
-            p.then(res => {
+       · The wrappers are tagged, so we can tell "we installed a hook" from
+         "our hook is still the live one". A plain `w.fetch = ...` is easy for
+         a later page script (an instrumentation SDK, a polyfill) to replace,
+         and the old code had no way to notice that had happened.
+
+       · window.fetch is installed as an accessor, so anything assigned to it
+         afterwards gets re-wrapped instead of evicting us.
+       ================================================================= */
+    const HOOK_TAG = "__cce_hook_version__";
+
+    /* Conversation requests this script's wrappers actually saw, versus the
+       ones the browser's resource timeline says the page made. A gap between
+       them means the hooks are being bypassed. */
+    const seenByHook = new Set();
+    const seenByTiming = new Set();
+
+    function fetchHookLive() {
+        try { return typeof w.fetch === "function" && w.fetch[HOOK_TAG] === VERSION; }
+        catch { return false; }
+    }
+    function xhrHookLive() {
+        try { return w.XMLHttpRequest?.prototype?.open?.[HOOK_TAG] === VERSION; }
+        catch { return false; }
+    }
+
+    /* The fetch that existed before any wrapper — ours or the page's — went
+       on. The exporter's own requests go through this, so they never echo
+       back into store() as if ChatGPT had made them. */
+    const pristineFetch = w.fetch;
+    const OWN_REQUEST = "__cce_own_request__";
+
+    /* The headers ChatGPT itself sends to /backend-api (bearer token, device
+       id, client version, workspace id). The exporter replays them on its own
+       same-origin requests for the missing pages — they never leave the page,
+       and are never logged or stored. A GET for the conversation itself is
+       the best template; any other authorised backend-api GET will do until
+       one is seen. */
+    let apiHeaders = null;
+    let apiHeadersFromConversation = false;
+    const NOT_REPLAYED = /^(content-type|content-length|x-openai-target-(path|route))$/i;
+
+    function rememberApiHeaders(req, init) {
+        try {
+            const url = reqUrl(req);
+            const u = toUrl(url);
+            if (!u || u.origin !== location.origin || !u.pathname.startsWith("/backend-api/")) return;
+            const method = String((init && init.method) || (req && typeof req === "object" && req.method) || "GET");
+            if (method.toUpperCase() !== "GET") return;
+            const fromConv = !!apiConvId(url);
+            if (apiHeadersFromConversation && !fromConv) return;
+
+            const src = (init && init.headers)
+                || (req && typeof req === "object" && typeof req.url === "string" ? req.headers : null);
+            if (!src) return;
+            const h = new (w.Headers || Headers)(src);
+            if (!h.get("authorization")) return;
+            const out = {};
+            h.forEach((v, k) => { if (!NOT_REPLAYED.test(k)) out[k] = v; });
+            apiHeaders = out;
+            apiHeadersFromConversation = fromConv;
+        } catch { /* never disrupt the page */ }
+    }
+
+    /* Requests whose path names the conversation on screen but which the
+       capture does not recognise. Reported once each (path shape and query
+       parameter names only), because a new endpoint is exactly how capture
+       has broken before. */
+    const unrecognised = new Set();
+    function noteUnrecognised(raw, via) {
+        try {
+            const here = currentConvId();
+            const u = toUrl(raw);
+            if (!here || !u || !u.pathname.startsWith("/backend-api/")) return;
+            if (!u.pathname.includes(here) && u.searchParams.get("conversation_id") !== here) return;
+            const shape = u.pathname.split(here).join("{id}")
+                + (u.search ? " ?" + [...u.searchParams.keys()].join("&") : "");
+            if (unrecognised.has(shape)) return;
+            unrecognised.add(shape);
+            capNote(`${via} request for this conversation that capture does not read:`, shape);
+        } catch { /* diagnostics only */ }
+    }
+
+    (function hookFetch() {
+        /* Version-stamped, not a bare boolean: an older copy of this script
+           that is still installed must not be able to claim the hook and
+           leave the current one blind. Wrapping an existing wrapper is
+           harmless — store() merges, so a double delivery is a no-op. */
+        if (w.__cce_fetch_hook__ === VERSION) return;
+        w.__cce_fetch_hook__ = VERSION;
+
+        function wrapFetch(orig) {
+            if (typeof orig !== "function") return orig;
+            if (orig[HOOK_TAG] === VERSION) return orig;      // already ours
+
+            const wrapped = function (...a) {
+                const p = orig.apply(this, a);
                 try {
-                    const req = a[0];
-                    const url = typeof req === "string" ? req : req?.url ?? "";
-                    if (!apiConvId(url) || !res?.ok) return;
-                    if (!(res.headers.get("content-type") ?? "").includes("application/json")) return;
-                    res.clone().json().then(j => store(url, j)).catch(() => {});
-                } catch { /* never disrupt the page */ }
-            }).catch(() => {});
-            return p;
-        };
+                    if (!p || typeof p.then !== "function") return p;
+                    if (a[1] && a[1][OWN_REQUEST]) return p;          // the exporter's own
+                    rememberApiHeaders(a[0], a[1]);
+                    p.then(res => {
+                        try {
+                            const url = reqUrl(a[0]);
+                            const id = apiConvId(url);
+                            if (captureDebug && /backend-api/.test(String(url))) {
+                                capLog("fetch", (toUrl(url) || {}).pathname || String(url),
+                                    "| id:", id,
+                                    "| ok:", res?.ok,
+                                    "| type:", ((res?.headers?.get("content-type")) || "").split(";")[0]);
+                            }
+                            if (!id) { noteUnrecognised(url, "fetch"); return; }
+                            seenByHook.add(id);
+                            const ct = ((res?.headers?.get("content-type")) || "").split(";")[0];
+                            capNote("conversation response", (toUrl(url) || {}).pathname,
+                                "| ok:", res?.ok, "| status:", res?.status, "| type:", ct);
+                            if (!res?.ok) return;
+                            if (!ct.includes("application/json")) return;
+                            res.clone().json()
+                                .then(j => store(url, j))
+                                .catch(e => capNote("response body could not be parsed as JSON:",
+                                    String((e && e.message) || e)));
+                        } catch { /* never disrupt the page */ }
+                    }).catch(() => {});
+                } catch { /* ditto */ }
+                return p;
+            };
+            try { wrapped[HOOK_TAG] = VERSION; } catch {}
+            return wrapped;
+        }
+
+        let current = wrapFetch(w.fetch);
+        try {
+            Object.defineProperty(w, "fetch", {
+                configurable: true,
+                enumerable: true,
+                get() { return current; },
+                /* Anything the page installs later is wrapped rather than
+                   allowed to evict us — instrumentation SDKs replace fetch
+                   long after document-start. */
+                set(v) {
+                    current = wrapFetch(v);
+                    capLog("window.fetch was reassigned by the page — re-wrapped");
+                },
+            });
+        } catch {
+            if (typeof current === "function") w.fetch = current;   // not configurable
+        }
     })();
 
     (function hookXhr() {
-        if (w.__cce_xh__) return;
-        w.__cce_xh__ = true;
+        if (w.__cce_xhr_hook__ === VERSION) return;
+        w.__cce_xhr_hook__ = VERSION;
         const X = w.XMLHttpRequest;
         if (!X?.prototype) return;
         const oOpen = X.prototype.open;
@@ -636,11 +1097,17 @@
             this.__cce_u__ = url;
             return oOpen.call(this, m, url, ...r);
         };
+        try { X.prototype.open[HOOK_TAG] = VERSION; } catch {}
         X.prototype.send = function (...a) {
             this.addEventListener("load", function () {
                 try {
                     const url = this.__cce_u__;
-                    if (!apiConvId(url)) return;
+                    if (captureDebug && /backend-api/.test(String(url))) {
+                        capLog("xhr", (toUrl(url) || {}).pathname || String(url),
+                            "| id:", apiConvId(url), "| status:", this.status);
+                    }
+                    if (!apiConvId(url)) { noteUnrecognised(url, "xhr"); return; }
+                    seenByHook.add(apiConvId(url));
                     if (this.status < 200 || this.status >= 300) return;
                     if (this.responseType && this.responseType !== "" && this.responseType !== "text") return;
                     store(url, JSON.parse(this.responseText));
@@ -650,11 +1117,220 @@
         };
     })();
 
+    /* The browser's resource timeline records every request this document
+       made, whether or not our wrappers were in the way. If a conversation
+       request shows up here but never reached the hooks, they are being
+       bypassed — a completely different problem from a changed payload, and
+       one we previously had no way to tell apart. */
+    (function observeTimings() {
+        if (typeof PerformanceObserver !== "function") return;
+        try {
+            const po = new PerformanceObserver(list => {
+                for (const e of list.getEntries()) {
+                    const id = apiConvId(e.name);
+                    if (!id) continue;
+                    seenByTiming.add(e.name);
+                    capLog("resource timing saw", (toUrl(e.name) || {}).pathname,
+                        seenByHook.has(id) ? "(hooks saw it too)" : "— THE HOOKS DID NOT SEE THIS");
+                }
+            });
+            po.observe({ type: "resource", buffered: true });
+        } catch { /* resource timing unavailable; diagnostics only */ }
+    })();
+
+    /* =================================================================
+       Backfill — fetch whatever the page has not loaded
+       -----------------------------------------------------------------
+       Passive capture only ever holds what ChatGPT chose to request, and
+       when the scroll-back requests do not reach (or are not recognised
+       by) the hooks, scrolling to the top fills the screen but not the
+       export. So an export of a partial capture now asks the server for
+       the conversation itself, using the same contract ChatGPT's own
+       client uses (read from its shipped bundle):
+
+         GET /backend-api/conversations/<id>?num_turns=N            newest page
+         GET /backend-api/conversations/<id>?num_turns=N&before=C   the page before
+             C = page_info.start_cursor of the page you already have
+         stop when page_info.has_previous_page === false
+
+       Pages come back newest first and are disjoint; the transcript is the
+       pages oldest-first, each in server order. Nothing is sorted.
+       ================================================================= */
+    const PAGE_TURNS = 100;      // what ChatGPT's own full-history reader asks for
+    const MAX_PAGES = 200;       // 20,000 turns; a loop guard, not a real limit
+
+    function readCookie(name) {
+        try {
+            const m = document.cookie.match(new RegExp("(?:^|;\\s*)" + name + "=([^;]*)"));
+            return m ? decodeURIComponent(m[1]) : null;
+        } catch { return null; }
+    }
+
+    /* Only needed when no ChatGPT request has shown us its headers yet. */
+    async function sessionHeaders() {
+        const res = await pristineFetch.call(w, "/api/auth/session", {
+            credentials: "same-origin", cache: "no-store", [OWN_REQUEST]: true,
+        });
+        if (!res.ok) throw new Error(`session lookup failed (HTTP ${res.status})`);
+        const s = await res.json();
+        if (!s || typeof s.accessToken !== "string" || !s.accessToken) {
+            throw new Error("not signed in (no access token in the session)");
+        }
+        const h = { authorization: `Bearer ${s.accessToken}` };
+        const did = readCookie("oai-did");
+        if (did) h["oai-device-id"] = did;
+        if (document.documentElement.lang) h["oai-language"] = document.documentElement.lang;
+        if (s.account?.id && s.account.structure && s.account.structure !== "personal") {
+            h["chatgpt-account-id"] = s.account.id;
+        }
+        return h;
+    }
+
+    async function getPage(id, before, headers) {
+        const u = new URL(`/backend-api/conversations/${id}`, location.origin);
+        u.searchParams.set("include_has_versions", "true");
+        u.searchParams.set("num_turns", String(PAGE_TURNS));
+        if (before) u.searchParams.set("before", before);
+        return pristineFetch.call(w, u.href, {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store",
+            headers: Object.assign({ accept: "application/json" }, headers, {
+                "x-openai-target-path": `/backend-api/conversations/${id}`,
+                "x-openai-target-route": "/backend-api/conversations/{conversation_id}",
+            }),
+            [OWN_REQUEST]: true,
+        });
+    }
+
+    async function fetchFullConversation(id, onProgress) {
+        let headers = apiHeaders;
+        let fromSession = false;
+        if (!headers) { headers = await sessionHeaders(); fromSession = true; }
+
+        const pages = [];
+        const cursors = new Set();
+        let before = null;
+        let count = 0;
+
+        for (let i = 0; i < MAX_PAGES; i++) {
+            let res = await getPage(id, before, headers);
+            /* Headers borrowed from an earlier request can carry a token
+               that has since been rotated: get a fresh one, once. */
+            if ((res.status === 401 || res.status === 403) && !fromSession) {
+                headers = await sessionHeaders();
+                fromSession = true;
+                res = await getPage(id, before, headers);
+            }
+            if (!res.ok) throw new Error(`ChatGPT answered HTTP ${res.status}`);
+            const j = await res.json();
+
+            /* Legacy whole-tree shape: one response is the whole thing. */
+            if (i === 0 && isMappingTree(j) && !Array.isArray(j.messages)) {
+                if (!chainStatus(j).complete) throw new Error("the server sent an incomplete tree");
+                return j;
+            }
+
+            if (!j || typeof j !== "object" || !Array.isArray(j.messages)
+                || !j.page_info || typeof j.page_info !== "object") {
+                throw new Error("unexpected page shape — keys: "
+                    + (j && typeof j === "object" ? Object.keys(j).slice(0, 12).join(",") : typeof j));
+            }
+            if (j.conversation_id && j.conversation_id !== id) throw new Error("the server answered for a different conversation");
+
+            pages.push(j);
+            count += j.messages.length;
+            if (onProgress) onProgress(pages.length, count);
+
+            const pi = j.page_info;
+            if (pi.has_previous_page !== true) break;
+            const c = pi.start_cursor;
+            if (typeof c !== "string" || !c || cursors.has(c)) throw new Error("paging cursor missing or repeated");
+            cursors.add(c);
+            before = c;
+            if (i === MAX_PAGES - 1) throw new Error(`gave up after ${MAX_PAGES} pages`);
+        }
+
+        const seen = new Set();
+        const messages = [];
+        for (let p = pages.length - 1; p >= 0; p--) {
+            for (const m of pages[p].messages) {
+                if (!m || typeof m !== "object") continue;
+                if (m.id != null && seen.has(m.id)) continue;
+                if (m.id != null) seen.add(m.id);
+                messages.push(m);
+            }
+        }
+        const newest = pages[0];
+        const oldest = pages[pages.length - 1];
+        return Object.assign({}, newest, {
+            messages,
+            page_info: Object.assign({}, newest.page_info, {
+                has_previous_page: false,
+                start_cursor: oldest.page_info.start_cursor ?? null,
+            }),
+        });
+    }
+
+    /* One backfill per conversation at a time; repeated clicks share it. */
+    const backfills = new Map();
+
+    function backfill(id) {
+        if (backfills.has(id)) return backfills.get(id);
+        const job = (async () => {
+            let announced = false;
+            const full = await fetchFullConversation(id, (pages, n) => {
+                if (pages === 2 && !announced) {
+                    announced = true;
+                    toast("Fetching the older messages from ChatGPT…", "info");
+                }
+                capLog(`backfill page ${pages}: ${n} messages so far`);
+            });
+            const status = payloadStatus(full, true);
+            putCapture(id, `/backend-api/conversations/${id}`, full, status, captureSig(full, status));
+            console.log(`[${SCRIPT_NAME}] fetched ${id} in full — ${status.depth} ${status.unit}`);
+            if (id === currentConvId()) { refreshFab(); repaintPanel(); }
+            return captures.get(id);
+        })();
+        backfills.set(id, job);
+        job.then(() => backfills.delete(id), () => backfills.delete(id));
+        return job;
+    }
+
+    /* What an export should use: the capture if it is complete, otherwise
+       the whole conversation fetched from the server. If that fetch fails,
+       fall back to the partial capture and say so plainly — a silently
+       short export is the bug this exists to prevent. */
+    async function exportable() {
+        const id = currentConvId();
+        const cap = active();
+        if (!id || (cap && cap.complete)) return cap;
+        try {
+            return await backfill(id);
+        } catch (err) {
+            const why = String((err && err.message) || err);
+            console.warn(`[${SCRIPT_NAME}] could not fetch the full conversation:`, why);
+            if (!cap) return null;
+            toast(`Couldn't fetch the older messages (${why}). Exporting only the `
+                + `${cap.depth} captured so far.`, "error");
+            return cap;
+        }
+    }
+
     /* =================================================================
        Conversation tree → linear message list + metadata
        ================================================================= */
     function linearize(json) {
         if (!isConversation(json)) return [];
+
+        /* Current shape: already in order, and deliberately NOT re-sorted —
+           create_time is not monotonic across a conversation, so sorting by
+           it would scramble the transcript. */
+        if (isMessageList(json)) {
+            return json.messages.filter(
+                m => m && !m.metadata?.is_visually_hidden_from_conversation);
+        }
+
         const { mapping, current_node } = json;
         if (!current_node || !mapping[current_node]) return [];
 
@@ -1069,13 +1745,15 @@
     async function clip(text) {
         try { await navigator.clipboard.writeText(text); return true; }
         catch {
-            const t = Object.assign(document.createElement("textarea"), { value: text });
-            t.style.cssText = "position:fixed;opacity:0;pointer-events:none";
-            document.body.appendChild(t);
-            t.select();
-            const ok = document.execCommand("copy");
-            t.remove();
-            return ok;
+            try {
+                const t = Object.assign(document.createElement("textarea"), { value: text });
+                t.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+                document.body.appendChild(t);
+                t.select();
+                const ok = document.execCommand("copy");
+                t.remove();
+                return ok;
+            } catch { return false; }
         }
     }
 
@@ -1084,16 +1762,18 @@
        ================================================================= */
     function noData() { toast("No data captured for this conversation — refresh the page.", "error"); }
 
-    function dlRaw() {
-        const c = active();
+    /* Every export goes through exportable(), so a partial capture is
+       completed from the server first instead of being exported short. */
+    async function dlRaw() {
+        const c = await exportable();
         if (!c) return noData();
         const n = safeName(c.json.title ?? c.id);
         download(`${n}.raw.json`, JSON.stringify(c.json, null, 2), "application/json");
         toast(`Downloaded ${n}.raw.json`, "success");
     }
 
-    function dlClean() {
-        const c = active();
+    async function dlClean() {
+        const c = await exportable();
         if (!c) return noData();
         const obj = toCleanJson(c.json);
         const n = safeName(obj.title);
@@ -1101,26 +1781,31 @@
         toast(`Downloaded ${n}.json`, "success");
     }
 
-    function dlMarkdown() {
-        const c = active();
+    async function dlMarkdown() {
+        const c = await exportable();
         if (!c) return noData();
         const n = safeName(c.json.title ?? c.id);
         download(`${n}.md`, toMarkdown(c.json), "text/markdown");
         toast(`Downloaded ${n}.md`, "success");
     }
 
-    function cpClean() {
-        const c = active();
+    /* The clipboard may refuse a write that lands long after the click
+       (a slow backfill); by then the full conversation is cached, so a
+       second click copies instantly. */
+    function copyFailed() { toast("Copy failed — click Copy again (the conversation is loaded now)", "error"); }
+
+    async function cpClean() {
+        const c = await exportable();
         if (!c) return noData();
-        clip(JSON.stringify(toCleanJson(c.json), null, 2))
-            .then(ok => toast(ok ? "Clean JSON → clipboard" : "Copy failed", ok ? "success" : "error"));
+        const ok = await clip(JSON.stringify(toCleanJson(c.json), null, 2));
+        ok ? toast("Clean JSON → clipboard", "success") : copyFailed();
     }
 
-    function cpMarkdown() {
-        const c = active();
+    async function cpMarkdown() {
+        const c = await exportable();
         if (!c) return noData();
-        clip(toMarkdown(c.json))
-            .then(ok => toast(ok ? "Markdown → clipboard" : "Copy failed", ok ? "success" : "error"));
+        const ok = await clip(toMarkdown(c.json));
+        ok ? toast("Markdown → clipboard", "success") : copyFailed();
     }
 
     /* =================================================================
@@ -1230,8 +1915,11 @@
 
     function refreshFab() {
         if (!fab) return;
-        fab.style.background = active() ? "#10a37f" : "#6e6e80";
-        fab.title = `${SCRIPT_NAME} v${VERSION}\nLong paste: ${PASTE_MODE_SHORT[pasteCfg.mode]}`;
+        const cap = active();
+        fab.style.background = !cap ? "#6e6e80" : cap.complete ? "#10a37f" : "#d97706";
+        fab.title = `${SCRIPT_NAME} v${VERSION}`
+            + (cap && !cap.complete ? `\nPartial capture: ${cap.depth} messages so far (export fetches the rest)` : "")
+            + `\nLong paste: ${PASTE_MODE_SHORT[pasteCfg.mode]}`;
     }
 
     function escHtml(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
@@ -1324,7 +2012,14 @@
         return box;
     }
 
-    function openPanel() {
+    /* The panel is built from a snapshot; rebuild it in place when the
+       capture changes underneath it, so a "Partial" banner cannot outlive
+       the partial capture. */
+    function repaintPanel() {
+        if (panelVisible && panel) openPanel(false);
+    }
+
+    function openPanel(animate = true) {
         if (panel) panel.remove();
         panelVisible = true;
         const T = getTheme();
@@ -1386,6 +2081,20 @@
                 ? "No data captured yet. <b>Refresh</b> this page to capture."
                 : "Navigate to a conversation to begin.";
             info.innerHTML = `<div style="color:${T.dim};text-align:center;padding:12px 0">${hint}</div>`;
+        }
+
+        if (cap && !cap.complete) {
+            const warn = document.createElement("div");
+            Object.assign(warn.style, {
+                margin: "0 16px 12px", padding: "8px 10px", borderRadius: "8px",
+                background: "rgba(217,119,6,.12)", border: "1px solid rgba(217,119,6,.45)",
+                color: T.text, fontSize: "11.5px", lineHeight: "1.45",
+            });
+            warn.innerHTML =
+                `<b style="color:#d97706">Partial capture</b> — ChatGPT has only sent `
+                + `${cap.depth} message${cap.depth === 1 ? "" : "s"} so far. Exporting fetches `
+                + `the rest of the conversation first; no need to scroll.`;
+            info.appendChild(warn);
         }
 
         /* ---- export rows ---- */
@@ -1476,7 +2185,14 @@
         panel.appendChild(makePasteSection(T));
         panel.appendChild(foot);
         document.body.appendChild(panel);
-        requestAnimationFrame(() => { panel.style.opacity = "1"; panel.style.transform = "translateY(0) scale(1)"; });
+        if (animate) {
+            const ref = panel;
+            requestAnimationFrame(() => { ref.style.opacity = "1"; ref.style.transform = "translateY(0) scale(1)"; });
+        } else {
+            panel.style.transition = "none";
+            panel.style.opacity = "1";
+            panel.style.transform = "none";
+        }
     }
 
     function closePanel() {
@@ -1525,6 +2241,36 @@
         }, true);
     }
 
+    /* If a conversation page produces no payload at all, say so once —
+       otherwise the only symptom is a grey button and a silent console. */
+    let captureHintArmed = false;
+    function armCaptureHint() {
+        if (captureHintArmed) return;
+        captureHintArmed = true;
+        setTimeout(() => {
+            if (!currentConvId() || active()) return;
+            if (seenByTiming.size && !seenByHook.size) {
+                console.warn(`[${SCRIPT_NAME}] v${VERSION}: the browser DID request the `
+                    + `conversation (${seenByTiming.size}x) but it never reached this `
+                    + `script's network hooks — they are being bypassed. `
+                    + `fetch hook live: ${fetchHookLive()}, xhr hook live: ${xhrHookLive()}.`);
+            } else if (!seenByTiming.size) {
+                console.warn(`[${SCRIPT_NAME}] v${VERSION}: no conversation request was `
+                    + `observed at all — the page may be serving it from a worker, a `
+                    + `service worker, or a cache.`);
+            } else if (!storeCalls) {
+                console.warn(`[${SCRIPT_NAME}] v${VERSION}: the hooks saw the request but no `
+                    + `body ever reached the parser — look for the "conversation response" `
+                    + `note above for its status and content-type.`);
+            } else {
+                console.warn(`[${SCRIPT_NAME}] v${VERSION}: ${storeCalls} payload(s) were `
+                    + `parsed but none were usable — see the "ignored —" note above, which `
+                    + `names the shape ChatGPT actually sent.`);
+            }
+            reportEnvironment();
+        }, 9000);
+    }
+
     /* =================================================================
        Tampermonkey menu
        ================================================================= */
@@ -1550,6 +2296,8 @@
             });
         }
         add(`${pasteCfg.debug ? "☑" : "☐"} Paste diagnostics in console`, () => setPasteCfg({ debug: !pasteCfg.debug }));
+        add(`${captureDebug ? "☑" : "☐"} Capture diagnostics in console`, () => setCaptureDebug(!captureDebug));
+        add("Report exporter environment…", reportEnvironment);
         add("Diagnose long paste…", diagnose);
         add("Reset paste calibration", () => {
             setPasteCfg({ chunkSize: PASTE_DEFAULTS.chunkSize, strategy: "auto" });
@@ -1572,6 +2320,8 @@
         watchNav();
         bindClickAway();
         refreshMenu();
+        armCaptureHint();
+        if (captureDebug) reportEnvironment();
         pasteDebug(`ready · mode=${pasteCfg.mode} threshold=${pasteCfg.threshold} chunk=${pasteChunk()}`);
     }
 
@@ -1579,6 +2329,21 @@
 
     /* Narrow test hook used by paste-test-harness.html. Exposes no clipboard
        data — only the pure helpers and the settings object. */
+    /* Exporter diagnostics, callable from the console:  __cce__.report()  */
+    w.__cce__ = {
+        version: VERSION,
+        report: reportEnvironment,
+        get captures() { return captures; },
+        get active() { return active(); },
+        setDebug: setCaptureDebug,
+        /* the real formatters, so an export can be checked without
+           downloading it */
+        toCleanJson, toMarkdown, linearize,
+        /* fetch the whole conversation on screen now, as an export would:
+           (await __cce__.fetchFull()).depth  */
+        fetchFull: () => { const id = currentConvId(); return id ? backfill(id) : Promise.resolve(null); },
+    };
+
     w.__clpc__ = {
         version: VERSION,
         get busy() { return replaying; },

@@ -4,6 +4,14 @@
 
 # Repository metadata and intentionally tracked files.
 !/.gitignore
-!/ChatGPT Conversation Exporter.js
+!/.gitattributes
 !/README.md
 !/LICENSE
+!/package.json
+!/build.js
+!/ChatGPT Conversation Exporter.user.js
+
+# Source, tests and notes. Exported conversations never belong here.
+!/src/
+!/test/
+!/docs/
