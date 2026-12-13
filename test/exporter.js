@@ -1,11 +1,10 @@
-// Node harness for the exporter's capture + backfill paths.
-// usage: node test-backfill.js "<path to ChatGPT Conversation Exporter.user.js>"
-"use strict";
-const fs = require("fs");
-const vm = require("vm");
-const { resolveObjectURL } = require("buffer");
+/* Capture, paging and export, run against the built script in a fake page.
+   Started by test/run.js. */
+import { readFileSync } from "node:fs";
+import { resolveObjectURL } from "node:buffer";
+import vm from "node:vm";
 
-const SRC = fs.readFileSync(process.argv[2], "utf8");
+const SRC = readFileSync(new URL("../ChatGPT Conversation Exporter.user.js", import.meta.url), "utf8");
 const ID = "11111111-2222-3333-4444-555555555555";
 const ORIGIN = "https://chatgpt.com";
 
@@ -48,6 +47,7 @@ function jsonResponse(obj, status = 200) {
 }
 
 function makeEnv(opts = {}) {
+    const env = { serverDown: !!opts.serverDown };
     const all = makeMessages(opts.turns ?? 60);
     const net = [];             // every request the "browser" saw
     const downloads = [];
@@ -60,16 +60,17 @@ function makeEnv(opts = {}) {
         const url = new URL(typeof input === "string" ? input : (input.url || input.href), ORIGIN);
         const headers = new Headers((init && init.headers) || (input && input.headers) || {});
         net.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), auth: headers.get("authorization"),
-                   target: headers.get("x-openai-target-path"), own: !!(init && init.__cce_own_request__) });
+                   target: headers.get("x-openai-target-path"), });
         if (url.pathname === "/api/auth/session") {
             return jsonResponse({ accessToken: "FRESH", account: { id: "acct", structure: "personal" } });
         }
-        if (opts.serverDown && url.pathname.startsWith(`/backend-api/conversations/${ID}`) && init && init.__cce_own_request__) {
+        if (env.serverDown && url.searchParams.get("num_turns") === "100") {
             return jsonResponse({ detail: "boom" }, 500);
         }
         if (opts.rejectToken && headers.get("authorization") === `Bearer ${opts.rejectToken}`) {
             return jsonResponse({ detail: "expired" }, 401);
         }
+        if (env.next) { const body = env.next; env.next = null; return jsonResponse(body); }
         const isMsgs = url.pathname === `/backend-api/conversations/${ID}/messages`;
         if (url.pathname === `/backend-api/conversations/${ID}` || isMsgs || url.pathname === `/backend-api/conversations/${ID}/history`) {
             const p = serverPage(all, Number(url.searchParams.get("num_turns") || 10), url.searchParams.get("before"));
@@ -81,31 +82,33 @@ function makeEnv(opts = {}) {
         return jsonResponse({});
     };
 
+    /* Just enough DOM for the panel to be built; its looks are checked in a browser. */
     function el(tag) {
-        const e = {
-            tagName: String(tag).toUpperCase(), style: {}, children: [], isConnected: true,
+        return {
+            tagName: String(tag).toUpperCase(), nodeType: 1, style: {}, attributes: {}, children: [], isConnected: true,
             classList: { contains: () => false, add() {}, remove() {} },
-            appendChild(c) { this.children.push(c); appended.push(c); return c; },
-            append(...c) { for (const x of c) this.appendChild(x); },
-            remove() {}, addEventListener() {}, removeEventListener() {}, setAttribute() {}, getAttribute() { return null; },
-            contains() { return false; }, matches() { return false; }, closest() { return null; }, querySelector() { return null; },
+            setAttribute(name, value) { this.attributes[name] = value; }, getAttribute(name) { return this.attributes[name] ?? null; },
+            append(...nodes) { for (const node of nodes) { this.children.push(node); appended.push(node); } },
+            appendChild(node) { this.append(node); return node; },
+            replaceChildren(...nodes) { this.children = nodes; },
+            attachShadow() { return el("shadow"); },
+            remove() {}, addEventListener() {}, matches() { return false; }, closest() { return null; },
             select() {}, focus() {},
-            get lastChild() { return this.children[this.children.length - 1] || el("div"); },
             click() { if (this.download) downloads.push({ name: this.download, href: this.href }); },
         };
-        return e;
     }
     const body = el("body");
     const document = {
         readyState: "complete", body, documentElement: Object.assign(el("html"), { lang: "en-US" }),
         cookie: "oai-did=device-123; other=x", activeElement: null,
-        createElement: el, querySelector: () => null, getElementById: () => null,
+        createElement: el, createElementNS: (ns, tag) => el(tag), querySelector: () => null, getElementById: () => null,
         addEventListener() {}, execCommand: () => false, createRange: () => ({ selectNodeContents() {}, collapse() {} }),
     };
 
     const sandbox = {
         console: { log() {}, warn() {}, error() {}, info() {} },   // keep the run quiet
-        setTimeout, clearTimeout, queueMicrotask,
+        setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
+        performance: { getEntriesByType: () => [] },
         URL, URLSearchParams, Headers, Request, Response, Blob,
         document,
         location: new URL(`${ORIGIN}/c/${ID}`),
@@ -113,7 +116,6 @@ function makeEnv(opts = {}) {
         navigator: { clipboard: { writeText: async t => { clipboard = t; } } },
         localStorage: { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); } },
         requestAnimationFrame: cb => setTimeout(cb, 0),
-        getComputedStyle: () => ({ backgroundColor: "rgb(255, 255, 255)" }),
         addEventListener() {}, confirm: () => true, prompt: () => null,
         XMLHttpRequest: class { open() {} send() {} addEventListener() {} },
         GM_registerMenuCommand: (label, fn) => { menu[label.replace(/^[☑☐●○]\s*/, "")] = fn; return label; },
@@ -125,13 +127,12 @@ function makeEnv(opts = {}) {
     vm.createContext(sandbox);
     vm.runInContext(SRC, sandbox, { filename: "exporter.user.js" });
 
-    const toasts = () => appended.filter(e => e.tagName === "DIV" && typeof e.textContent === "string"
-        && /#10a37f|#ef4444|#3b82f6/.test(e.style.background || "")).map(e => e.textContent);
+    const toasts = () => appended.filter(e => /^toast /.test(e.attributes?.class ?? "")).map(e => e.children.join(""));
     const lastDownload = async () => {
         const d = downloads[downloads.length - 1];
         return d ? { name: d.name, text: await resolveObjectURL(d.href).text() } : null;
     };
-    return { sandbox, w: sandbox, all, net, menu, toasts, lastDownload, get clipboard() { return clipboard; } };
+    return { env, w: sandbox, api: sandbox.__cce__.export, all, net, menu, toasts, lastDownload, get clipboard() { return clipboard; } };
 }
 
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms));
@@ -148,14 +149,14 @@ const expectedOrder = n => makeMessages(n).map(m => m.id);
     {
         const e = makeEnv();
         await e.w.fetch(PAGE0, AUTH); await tick();
-        let cap = e.w.__cce__.active;
-        ok(cap && cap.complete === false && cap.depth === 20, "initial page captured as partial (20 msgs)", cap && { c: cap.complete, d: cap.depth });
+        let cap = e.api.current;
+        ok(cap && cap.complete === false && cap.count === 20, "initial page captured as partial (20 msgs)", cap && { c: cap.complete, d: cap.count });
         // a future endpoint the filter does not know about
         await e.w.fetch(`/backend-api/conversations/${ID}/history?before=u51&num_turns=10`, AUTH); await tick();
-        cap = e.w.__cce__.active;
-        ok(cap.depth === 20, "unrecognised scroll-back is not merged (still 20)");
-        ok(e.w.__cce__.report().unrecognisedConversationRequests.some(s => s.startsWith("/backend-api/conversations/{id}/history")),
-            "the unrecognised path is reported (shape only)", e.w.__cce__.report().unrecognisedConversationRequests);
+        cap = e.api.current;
+        ok(cap.count === 20, "unrecognised scroll-back is not merged (still 20)");
+        ok(e.w.__cce__.report().export.unrecognisedRequests.some(s => s.startsWith("/backend-api/conversations/{id}/history")),
+            "the unrecognised path is reported (shape only)", e.w.__cce__.report().export.unrecognisedRequests);
 
         const before = e.net.length;
         await e.menu["Export Markdown"](); await tick();
@@ -169,13 +170,13 @@ const expectedOrder = n => makeMessages(n).map(m => m.id);
             "60 turns fit one 100-turn page: exactly one backfill request", own.map(r => r.query));
         ok(own.every(r => r.auth === "Bearer PAGE" && r.target === `/backend-api/conversations/${ID}`),
             "backfill reuses the page's own auth header and sets the target path");
-        cap = e.w.__cce__.active;
-        ok(cap.complete === true && cap.depth === 120, "capture is now complete (button turns green)", { c: cap.complete, d: cap.depth });
+        cap = e.api.current;
+        ok(cap.complete === true && cap.count === 120, "capture is now complete (button turns green)", { c: cap.complete, d: cap.count });
 
         const n = e.net.length;
         await e.menu["Export Clean JSON"](); await tick();
         const cj = JSON.parse((await e.lastDownload()).text);
-        ok(e.net.length === n, "second export uses the cached full capture — no new requests");
+        ok(e.net.length === n + 1, "a second export asks the server again: something may have been said since");
         ok(cj.messages.length === 120 && cj.messages[0].content === "question 1" && cj.messages[119].content === "answer 60",
             "Clean JSON has all 120, oldest first");
     }
@@ -188,18 +189,18 @@ const expectedOrder = n => makeMessages(n).map(m => m.id);
         for (let i = 0; i < 6; i++) {           // scroll to the top: 5 pages of 10 turns
             await e.w.fetch(`/backend-api/conversations/${ID}/messages?before=${cursor}&num_turns=10&include_has_versions=true`, AUTH);
             await tick();
-            const cap = e.w.__cce__.active;
-            cursor = e.w.__cce__.linearize(cap.json)[0].id;
+            const cap = e.api.current;
+            cursor = e.api.linearize(cap.json)[0].id;
             if (cap.complete) break;
         }
-        const cap = e.w.__cce__.active;
-        ok(cap.complete === true && cap.depth === 120, "scrolling to the top completes the capture", { c: cap.complete, d: cap.depth });
+        const cap = e.api.current;
+        ok(cap.complete === true && cap.count === 120, "scrolling to the top completes the capture", { c: cap.complete, d: cap.count });
         ok(cap.json.title === "Test conversation" && cap.json.current_node === "a60", "title and current_node survive the title-less pages");
-        const ids = e.w.__cce__.linearize(cap.json).map(m => m.id);
+        const ids = e.api.linearize(cap.json).map(m => m.id);
         ok(JSON.stringify(ids) === JSON.stringify(expectedOrder(60)), "merged order is oldest -> newest");
         const n = e.net.length;
         await e.menu["Export Markdown"](); await tick();
-        ok(e.net.length === n, "export needs no backfill after a full scroll");
+        ok(e.net.length === n + 1, "the export checks with the server once");
         ok(mdOrder((await e.lastDownload()).text).length === 120, "markdown has all 120");
     }
 
@@ -207,7 +208,7 @@ const expectedOrder = n => makeMessages(n).map(m => m.id);
     {
         const e = makeEnv();
         await e.w.fetch(`/backend-api/conversations/${ID}/messages?before=u11&num_turns=10`, AUTH); await tick();
-        ok(e.w.__cce__.active === null, "not stored on its own (it would read as complete)");
+        ok(e.api.current === null, "not stored on its own (it would read as complete)");
     }
 
     console.log("\n[2] multi-page backfill (250 turns -> 3 pages of 100)");
@@ -227,10 +228,10 @@ const expectedOrder = n => makeMessages(n).map(m => m.id);
     {
         const e = makeEnv();
         await e.w.fetch(new URL(PAGE0, ORIGIN), AUTH); await tick();
-        const cap = e.w.__cce__.active;
-        ok(cap && cap.depth === 20, "URL-object request captured", cap && cap.depth);
+        const cap = e.api.current;
+        ok(cap && cap.count === 20, "URL-object request captured", cap && cap.count);
         await e.w.fetch(new Request(`${ORIGIN}/backend-api/conversations/${ID}?num_turns=10&before=u51`, AUTH)); await tick();
-        ok(e.w.__cce__.active.depth === 40, "Request-object older page merged", e.w.__cce__.active.depth);
+        ok(e.api.current.count === 40, "Request-object older page merged", e.api.current.count);
     }
 
     console.log("\n[4] passive capture via the real endpoint still works, and ?before= decides the side");
@@ -238,7 +239,7 @@ const expectedOrder = n => makeMessages(n).map(m => m.id);
         const e = makeEnv({ ambiguousOlder: true });   // older pages: no overlap, has_next_page false
         await e.w.fetch(PAGE0, AUTH); await tick();
         await e.w.fetch(`/backend-api/conversations/${ID}?num_turns=10&before=u51`, AUTH); await tick();
-        const ids = e.w.__cce__.linearize(e.w.__cce__.active.json).map(m => m.id);
+        const ids = e.api.linearize(e.api.current.json).map(m => m.id);
         ok(ids[0] === "u41" && ids[ids.length - 1] === "a60" && ids.length === 40, "older page prepended, not appended", ids.slice(0, 2).concat(ids.slice(-2)));
     }
 
@@ -282,9 +283,80 @@ const expectedOrder = n => makeMessages(n).map(m => m.id);
         const e = makeEnv();
         await e.w.fetch(PAGE0, AUTH); await tick();
         // menu has no copy entry; drive it through the exposed API instead
-        await e.w.__cce__.fetchFull();
-        const md = e.w.__cce__.toMarkdown(e.w.__cce__.active.json);
+        await e.api.fetchFull();
+        const md = e.api.toMarkdown(e.api.current.json);
         ok(mdOrder(md).length === 120, "fetchFull() completes the capture for copy/markdown");
+    }
+
+    console.log("\n[9] a complete capture goes stale when the conversation moves on");
+    {
+        const e = makeEnv({ turns: 5 });
+        await e.w.fetch(PAGE0, AUTH); await tick();
+        ok(e.api.current.complete === true && e.api.current.count === 10, "short conversation captured in full");
+        e.all.push(...makeMessages(6).slice(10));            // another turn; ChatGPT streams it, no refetch
+        await e.menu["Export Markdown"](); await tick();
+        ok(mdOrder((await e.lastDownload()).text).length === 12, "the next export includes the new turn", mdOrder((await e.lastDownload()).text));
+
+        e.env.serverDown = true;
+        await e.menu["Export Markdown"](); await tick();
+        ok(mdOrder((await e.lastDownload()).text).length === 12
+            && e.toasts().some(t => /Couldn't check for newer messages/.test(t)), "server unreachable: the capture is exported, with a warning", e.toasts());
+    }
+
+    console.log("\n[10] merging never mixes branches or hides a gap");
+    {
+        const page = (messages, info) => ({ conversation_id: ID, title: "T", current_node: messages.at(-1).id, messages,
+            page_info: { has_previous_page: false, has_next_page: false, start_cursor: messages[0].id, end_cursor: messages.at(-1).id, ...info } });
+        const deliver = async (e, body, query = "") => {
+            e.env.next = body;
+            await e.w.fetch(`/backend-api/conversations/${ID}?num_turns=10${query}`, AUTH); await tick();
+            return e.api.current && e.api.linearize(e.api.current.json).map(m => m.id).join(" ");
+        };
+        const m = makeMessages(8);
+
+        let e = makeEnv();
+        await deliver(e, page(m.slice(0, 6)));
+        const edited = { ...m[4], id: "u3-edited" };
+        ok(await deliver(e, page([...m.slice(2, 4), edited], { has_previous_page: true })) === "u1 a1 u2 a2 u3-edited",
+            "an edited message replaces the branch it was on", e.api.current.json.messages.map(x => x.id));
+        ok(e.api.current.complete === true, "and the capture still knows it reaches the start");
+
+        e = makeEnv();
+        await deliver(e, page(m.slice(0, 4)));
+        ok(await deliver(e, page(m.slice(10), { has_previous_page: true })) === "u6 a6 u7 a7 u8 a8" && e.api.current.complete === false,
+            "a newest page that does not reach what is held makes the capture partial again");
+        ok(await deliver(e, page(m.slice(0, 2), { has_next_page: true }), "&before=u2") === "u6 a6 u7 a7 u8 a8",
+            "an older page that does not connect is left out");
+        ok(await deliver(e, page(m.slice(8, 10), { has_next_page: true, has_previous_page: true }), "&before=u6") === "u5 a5 u6 a6 u7 a7 u8 a8",
+            "one that connects is put in front");
+    }
+
+    console.log("\n[11] the payload changes shape while the page is open");
+    {
+        const e = makeEnv({ turns: 3 });
+        await e.w.fetch(PAGE0, AUTH); await tick();
+        const messages = makeMessages(4);
+        const mapping = Object.fromEntries(messages.map((message, i) => [message.id, { id: message.id, message, parent: messages[i - 1]?.id ?? null }]));
+        e.env.next = { conversation_id: ID, title: "T", current_node: "a4", mapping };
+        await e.w.fetch(PAGE0, AUTH); await tick();
+        ok(e.api.linearize(e.api.current.json).length === 8 && e.api.current.count === 8, "a tree arriving after a list replaces it", e.api.current.count);
+        await e.w.fetch(PAGE0, AUTH); await tick();
+        ok(e.api.linearize(e.api.current.json).length === 6, "and the other way round");
+    }
+
+    console.log("\n[12] citations");
+    {
+        const e = makeEnv();
+        const cited = (id, url, text, refs) => ({ id, author: { role: "assistant" }, channel: "final", end_turn: true,
+            content: { content_type: "text", parts: [text] },
+            metadata: { content_references: refs ?? [{ matched_text: "@@", items: [{ url, title: "t", attribution: "$& Co" }] }] } });
+        const md = e.api.toMarkdown({ title: "T", current_node: "c", messages: [
+            cited("a", "https://one.example", "first @@"), cited("b", "https://two.example", "second @@"), cited("c", "https://one.example", "again @@"),
+            cited("d", "", "keep the spaces", [{ type: "sources_footnote", matched_text: " " }])] });
+        ok(/first {2}\(\[\$& Co\]\[1\]\)/.test(md) && /second {2}\(\[\$& Co\]\[2\]\)/.test(md) && /again {2}\(\[\$& Co\]\[1\]\)/.test(md),
+            "one numbering for the whole document", md.match(/.*Co.*/g));
+        ok(md.match(/^\[\d\]: /gm).length === 2, "each source is defined once");
+        ok(md.includes("keep the spaces"), "a footnote marker that is only a space does not eat the text");
     }
 
     console.log(`\n${pass} passed, ${fail} failed`);

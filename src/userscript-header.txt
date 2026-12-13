@@ -1,0 +1,15 @@
+// ==UserScript==
+// @name         ChatGPT Conversation Exporter
+// @namespace    chatgpt.conversation.exporter
+// @version      __VERSION__
+// @description  Export ChatGPT conversations (Raw JSON, Clean JSON, Markdown), keep long pastes inline instead of turning them into attachments, and stop ChatGPT rewriting megabytes to disk while you type.
+// @match        https://chatgpt.com/*
+// @match        https://chat.openai.com/*
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @run-at       document-start
+// @noframes
+// ==/UserScript==

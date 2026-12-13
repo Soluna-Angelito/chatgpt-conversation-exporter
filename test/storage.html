@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Disk writes — offline test page</title>
+<style>body { font: 13px/1.6 system-ui; margin: 20px; } .fail { color: #d00; font-weight: 600; }</style>
+<h1 style="font-size:17px">Disk writes — offline test page</h1>
+<p>Frames play the part of ChatGPT tabs: the built userscript plus a small stand-in for ChatGPT's storage code,
+   on the browser's real IndexedDB. This page itself has no userscript, so it sees what is truly on disk.</p>
+<ol id="log"></ol>
+<script>
+const DB = "codex-browser-host", STORE = "records", KEY = "codex.browser.persistedAtomState";
+const DRAFTS = "chatgpt-conversation-prompt-drafts-v2", HOME_DRAFTS = "composer-prompt-drafts-v2", CACHE = "chatgpt-search-results-v2";
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const settled = request => new Promise((ok, no) => { request.onsuccess = () => ok(request.result); request.onerror = () => no(request.error); });
+
+/* ── ChatGPT's side: every save opens the database, reads the whole record,
+      changes one entry and writes the whole record, one save after another. ── */
+function openHost() {
+    const opening = indexedDB.open(DB, 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore(STORE);
+    return settled(opening);
+}
+let queue = Promise.resolve();
+function saveHost(change, { strict = false } = {}) {
+    return queue = queue.catch(() => {}).then(async () => {
+        const db = await openHost();
+        try {
+            return await new Promise((ok, no) => {
+                const tx = db.transaction(STORE, "readwrite", strict ? { durability: "strict" } : undefined);
+                let putResult;
+                tx.oncomplete = () => ok(putResult);
+                tx.onabort = () => no(tx.error ?? new Error("aborted"));
+                const store = tx.objectStore(STORE);
+                const reading = store.get(KEY);
+                reading.onsuccess = () => {
+                    const before = reading.result ?? {};
+                    let after;
+                    try {
+                        after = change(before);
+                        if (strict || after !== reading.result) {
+                            const putting = store.put(after, KEY);
+                            putting.onsuccess = () => { putResult = putting.result; };
+                        }
+                    } catch (error) { tx.abort(); no(error); }
+                };
+            });
+        } finally { db.close(); }
+    });
+}
+const setEntry = (name, value) => state => ({ ...state, [name]: value });
+const setDraft = (list, id, draft) => state => {
+    const drafts = { ...state[list] };
+    delete drafts[id];
+    if (draft !== undefined) drafts[id] = draft;
+    return { ...state, [list]: drafts };
+};
+async function readHost() {
+    const db = await openHost();
+    try { return await settled(db.transaction(STORE).objectStore(STORE).get(KEY)); } finally { db.close(); }
+}
+async function resetHost() {
+    const db = await openHost();
+    try { await settled(db.transaction(STORE, "readwrite").objectStore(STORE).delete(KEY)); } finally { db.close(); }
+}
+
+/* ── inside a frame: expose the above next to the userscript ── */
+async function beTab() {
+    window.unsafeWindow = window;
+    const kept = {};
+    window.GM_getValue = (key, fallback) => kept[key] ?? fallback;
+    window.GM_setValue = (key, value) => { kept[key] = value; };
+    (0, eval)(await (await fetch("../ChatGPT Conversation Exporter.user.js", { cache: "no-store" })).text());
+    Object.assign(window, { tab: { saveHost, readHost, resetHost, setEntry, setDraft } });
+}
+
+/* ── the tests ── */
+let pass = 0;
+const failures = [];
+function check(ok, name, seen) {
+    ok ? pass++ : failures.push(`${name}${seen === undefined ? "" : ` → ${JSON.stringify(seen)}`}`);
+    const line = document.createElement("li");
+    line.textContent = `${ok ? "ok" : "FAIL"}  ${name}${ok || seen === undefined ? "" : ` → ${JSON.stringify(seen)}`}`;
+    if (!ok) line.className = "fail";
+    log.append(line);
+}
+async function ready(win) {
+    for (let i = 0; i < 400 && !win.tab; i++) await sleep(10);
+    return { ...win.tab, win, stats: () => win.__cce__.storage.stats, set: patch => win.__cce__.storage.set(patch), flush: () => win.__cce__.storage.flush() };
+}
+async function openTab() {
+    const frame = document.createElement("iframe");
+    frame.src = "storage.html?tab";
+    frame.style.display = "none";
+    document.body.append(frame);
+    await new Promise(done => { frame.onload = done; });
+    return Object.assign(await ready(frame.contentWindow), { frame, close: () => frame.remove() });
+}
+const CACHE_VALUE = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`chat${i}`, { text: "lorem ipsum ".repeat(1500) }]));
+const forgetStashes = () => Object.keys(localStorage).filter(key => key.startsWith("__cce_drafts__:")).forEach(key => localStorage.removeItem(key));
+async function seed(state = { theme: "dark", [CACHE]: CACHE_VALUE, [DRAFTS]: { other: "left alone" } }) {
+    const db = await openHost();
+    await settled(db.transaction(STORE, "readwrite").objectStore(STORE).put(state, KEY));
+    db.close();
+}
+/* Property order counts for drafts: ChatGPT evicts the oldest from the front. */
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const sameState = (a, b) => same(Object.entries(a).sort(), Object.entries(b).sort());
+
+const TESTS = {
+    async "typing: far fewer writes, nothing lost"() {
+        await seed();
+        const t = await openTab();
+        let text = "";
+        for (let i = 0; i < 28; i++) {
+            text += "가";
+            await t.saveHost(t.setDraft(DRAFTS, "me", text));
+            await t.saveHost(t.setDraft(HOME_DRAFTS, "home", text));
+            await sleep(200);
+        }
+        const { requested, written, reads } = t.stats();
+        check(requested === 56 && reads === 56, "every save ChatGPT asked for was counted", t.stats());
+        check(written <= 4, `56 saves became ${written} writes`, written);
+        check(same((await t.readHost())[DRAFTS], { other: "left alone", me: text }), "ChatGPT reads back what it believes it saved");
+        await sleep(3300);
+        const disk = await readHost();
+        check(disk[DRAFTS].me === text && disk[HOME_DRAFTS].home === text, "the last letters reach the disk on their own");
+        check(t.stats().waiting === 0, "nothing is left waiting");
+        check(disk.theme === "dark" && disk[DRAFTS].other === "left alone", "everything else is untouched");
+        check(!(CACHE in disk), "the search cache is gone from the record");
+        t.close();
+    },
+    async "what must not be held back"() {
+        await seed();
+        const t = await openTab();
+        const type = text => t.saveHost(t.setDraft(DRAFTS, "me", text));
+        await type("a"); await type("ab");
+        check(t.stats().waiting === 1 && (await readHost())[DRAFTS].me === "a", "an edit right after a write waits");
+        await t.saveHost(t.setEntry("theme", "light"));
+        let disk = await readHost();
+        check(disk.theme === "light" && disk[DRAFTS].me === "ab", "another setting is written at once and takes the waiting draft along", disk);
+        await type("abc");
+        await t.saveHost(t.setDraft(DRAFTS, "me", undefined));
+        check(!("me" in (await readHost())[DRAFTS]), "a sent or emptied draft disappears at once");
+        await sleep(3300);
+        check(!("me" in (await readHost())[DRAFTS]), "and does not come back later");
+        await type("x"); await type("xy");
+        const result = await t.saveHost(state => state, { strict: true });
+        check((await readHost())[DRAFTS].me === "xy", "a durable save is written at once");
+        check(result === KEY, "and returns the key");
+        await type("xyz");
+        check(t.stats().waiting === 1 && await type("xyz!") === KEY, "a held save also returns the key");
+        t.close();
+    },
+    async "search cache"() {
+        await seed();
+        const t = await openTab();
+        await t.saveHost(t.setEntry(CACHE, { ...CACHE_VALUE, fresh: 1 }));
+        check(!(CACHE in await readHost()) && t.stats().written === 1, "the first save removes it from the record");
+        const before = t.stats().written;
+        for (let i = 0; i < 5; i++) await t.saveHost(t.setEntry(CACHE, { fresh: i }));
+        check(t.stats().written === before, "a save that only concerns it is not written at all");
+        t.set({ dropSearchCache: false, batchDrafts: false });
+        await t.saveHost(t.setEntry(CACHE, { back: 1 }));
+        check(same((await readHost())[CACHE], { back: 1 }), "switched off: saved as ChatGPT wants it");
+        for (const text of ["a", "ab", "abc"]) {
+            await t.saveHost(t.setDraft(DRAFTS, "me", text));
+            if ((await readHost())[DRAFTS].me !== text) return check(false, "switched off: every draft save is written");
+        }
+        check(true, "switched off: every draft save is written");
+        t.close();
+    },
+    async "several tabs"() {
+        await seed();
+        const [a, b] = [await openTab(), await openTab()];
+        for (let i = 1; i <= 6; i++) {
+            await a.saveHost(a.setDraft(DRAFTS, "a", "a".repeat(i)));
+            await b.saveHost(b.setDraft(DRAFTS, "b", "b".repeat(i)));
+        }
+        await saveHost(setDraft(DRAFTS, "plain", "from a tab without the script"));
+        await saveHost(setEntry("theme", "blue"));
+        await Promise.all([a.flush(), b.flush()]); await sleep(100);
+        const disk = await readHost();
+        check(same(Object.entries(disk[DRAFTS]).sort(), [["a", "aaaaaa"], ["b", "bbbbbb"], ["other", "left alone"], ["plain", "from a tab without the script"]]),
+            "drafts typed in different tabs all survive", disk[DRAFTS]);
+        check(disk.theme === "blue", "so does a setting changed elsewhere");
+        a.close(); b.close();
+    },
+    async "signing out"() {
+        await seed();
+        const t = await openTab();
+        const type = text => t.saveHost(t.setDraft(DRAFTS, "me", text));
+        await type("secret"); await type("secret 2");
+        await t.resetHost();
+        check(t.stats().waiting === 0, "a reset drops what was waiting");
+        await sleep(3300);
+        check(await readHost() === undefined, "and nothing writes the record again");
+        await seed();
+        await t.flush(); await sleep(3100);
+        await type("secret"); await type("secret 2");
+        await resetHost();                              // another tab signs out
+        await t.flush(); await sleep(100);
+        check(await readHost() === undefined && t.stats().waiting === 0, "the same when another tab did it");
+        t.close();
+    },
+    async "closing the page right after typing"() {
+        for (const [how, leave] of [
+            ["reloading", t => t.win.location.reload()],
+            ["navigating away", t => { t.win.location.href = "about:blank"; }],
+            ["closing the window", t => t.win.close()],
+        ]) {
+            await seed();
+            const popup = open("storage.html?tab", "", "width=400,height=300");
+            if (!popup) { check(false, "could not open a window (allow pop-ups for this page)"); return; }
+            const t = await ready(popup);
+            await t.saveHost(t.setDraft(DRAFTS, "me", "fir"));
+            await t.saveHost(t.setDraft(DRAFTS, "me", "first words"));
+            const waited = t.stats().waiting === 1 && (await readHost())[DRAFTS].me === "fir";
+            leave(t);
+            await sleep(700);
+            /* the next ChatGPT page, whichever it is, finishes the job */
+            const next = await openTab();
+            const seen = (await next.readHost())[DRAFTS].me;
+            await sleep(200);
+            const disk = await readHost();
+            check(waited && seen === "first words" && disk[DRAFTS].me === "first words" && disk.theme === "dark", `${how} keeps the last words`, { waited, seen, me: disk[DRAFTS].me });
+            next.close();
+            popup.close();
+        }
+    },
+    async "closing the page leaves other tabs' work alone"() {
+        const leaveWith = async (meanwhile, state) => {
+            await seed(state); forgetStashes();
+            const popup = open("storage.html?tab", "", "width=400,height=300");
+            const t = await ready(popup);
+            await t.saveHost(t.setDraft(DRAFTS, "me", "fir"));
+            await t.saveHost(t.setDraft(DRAFTS, "me", "first words"));
+            await meanwhile(t);
+            t.win.location.href = "about:blank";
+            await sleep(400);
+            const next = await openTab();
+            await sleep(300);
+            popup.close(); next.close();
+            return readHost();
+        };
+        let disk = await leaveWith(async () => {
+            await saveHost(setDraft(DRAFTS, "other", undefined));
+            await saveHost(setDraft(DRAFTS, "new", "typed elsewhere"));
+            await saveHost(setEntry("theme", "light"));
+        });
+        check(same(disk[DRAFTS], { new: "typed elsewhere", me: "first words" }) && disk.theme === "light", "everything saved elsewhere stays, and so do the last words", disk[DRAFTS]);
+        disk = await leaveWith(() => saveHost(setDraft(DRAFTS, "me", undefined)));
+        check(!("me" in disk[DRAFTS]), "a draft sent from another tab stays gone", disk[DRAFTS]);
+        disk = await leaveWith(() => saveHost(setDraft(DRAFTS, "me", "newer")));
+        check(disk[DRAFTS].me === "newer", "a draft changed in another tab keeps that change", disk[DRAFTS]);
+        check(await leaveWith(() => resetHost()) === undefined, "signed out elsewhere stays signed out");
+        disk = await leaveWith(async t => { await t.resetHost(); await saveHost(setEntry("theme", "new user")); });
+        check(same(disk, { theme: "new user" }), "the next user sees nothing of it", disk);
+        check(!Object.keys(localStorage).some(key => key.startsWith("__cce_drafts__:")), "no text is left behind in localStorage");
+    },
+    async "held drafts and what can go wrong"() {
+        await seed();
+        const t = await openTab();
+        const type = text => t.saveHost(t.setDraft(DRAFTS, "me", text));
+        await type("a");
+        await t.saveHost(state => ({ ...state, [DRAFTS]: { ...state[DRAFTS] } }));
+        await t.saveHost(state => ({ ...state, [DRAFTS]: { ...state[DRAFTS] } }));
+        await type("after saves that changed nothing");
+        await sleep(3300);
+        check((await readHost())[DRAFTS].me === "after saves that changed nothing", "saves that change nothing do not disturb it");
+
+        await type("b"); await type("bc");
+        await saveHost(setDraft(DRAFTS, "me", undefined));
+        await sleep(3300);
+        check(!("me" in (await readHost())[DRAFTS]), "a draft sent from another window is not written again");
+
+        await type("c"); await type("cd");
+        const error = await type(() => {}).then(() => null, reason => reason);
+        check(error?.name === "DataCloneError", "an unstorable draft fails as it always did", String(error));
+        await t.saveHost(t.setEntry("theme", "still works"));
+        check((await readHost()).theme === "still works" && (await readHost())[DRAFTS].me === "cd", "and only that save fails");
+        const date = new Date(0);
+        await type(date);
+        check((await readHost())[DRAFTS].me?.getTime?.() === 0, "a draft JSON cannot carry is written at once");
+
+        await sleep(3100);
+        await type("d"); await type("de");
+        t.win.dispatchEvent(new Event("blur")); await sleep(200);
+        check((await readHost())[DRAFTS].me === "de", "switching to another window writes it");
+
+        await type("def");
+        const realNow = t.win.Date.now;
+        t.win.Date.now = () => realNow() - 3_600_000;
+        await type("defg"); await sleep(3300);
+        check((await readHost())[DRAFTS].me === "defg", "the computer's clock being set back changes nothing");
+        t.win.Date.now = realNow;
+
+        await type("e"); await type("ef");
+        const { open } = t.win.IDBFactory.prototype;
+        t.win.IDBFactory.prototype.open = () => { throw new Error("disk trouble"); };
+        await sleep(3100);
+        t.win.IDBFactory.prototype.open = open;
+        check(t.stats().waiting === 1, "a failed write keeps the draft", t.stats());
+        await sleep(3200);
+        check((await readHost())[DRAFTS].me === "ef", "and is tried again");
+        await type("efg");
+        check((await readHost())[DRAFTS].me === "efg", "after that, every save goes straight through");
+        t.close();
+    },
+    async "the database disappearing"() {
+        await seed();
+        const t = await openTab();
+        await t.saveHost(t.setDraft(DRAFTS, "me", "a"));
+        await t.saveHost(t.setDraft(DRAFTS, "me", "ab"));
+        await settled(indexedDB.deleteDatabase(DB));
+        await sleep(3300);
+        check(!(await indexedDB.databases()).some(db => db.name === DB) && t.stats().waiting === 0, "it is not created again");
+        t.close();
+    },
+    async "errors stay ChatGPT's own"() {
+        await seed();
+        const t = await openTab();
+        const error = await t.saveHost(t.setEntry("bad", () => {})).then(() => null, reason => reason);
+        check(error?.name === "DataCloneError", "an unstorable value fails as it always did", String(error));
+        check(!("bad" in await readHost()), "and leaves the record alone");
+        await t.saveHost(t.setEntry("theme", "after"));
+        check((await readHost()).theme === "after", "the next save works");
+        const other = await new Promise((ok, no) => {
+            const opening = t.win.indexedDB.open("unrelated", 1);
+            opening.onupgradeneeded = () => opening.result.createObjectStore("records");
+            opening.onerror = no;
+            opening.onsuccess = async () => {
+                const store = opening.result.transaction("records", "readwrite").objectStore("records");
+                store.put({ [CACHE]: 1 }, KEY);
+                const reading = store.get(KEY);
+                reading.onsuccess = () => { ok(reading.result); opening.result.close(); };
+            };
+        });
+        check(same(other, { [CACHE]: 1 }), "other databases are not touched");
+        t.close();
+    },
+    async "random saves from two tabs end in the state ChatGPT expects"() {
+        await seed({ theme: 0, [DRAFTS]: {}, [HOME_DRAFTS]: {} });
+        const tabs = [await openTab(), await openTab()];
+        let expected = { theme: 0, [DRAFTS]: {}, [HOME_DRAFTS]: {} };
+        let wrongReads = 0;
+        for (let i = 0; i < 500; i++) {
+            const t = tabs[i % 2];
+            /* each tab has drafts of its own, as two chats would */
+            const id = `${i % 2}-${Math.floor(Math.random() * 3)}`;
+            const list = Math.random() < .5 ? DRAFTS : HOME_DRAFTS;
+            const dice = Math.random();
+            const change = dice < .8 ? setDraft(list, id, `text ${i}`) : dice < .9 ? setDraft(list, id, undefined) : setEntry("theme", i);
+            expected = change(expected);
+            await t.saveHost(change, { strict: Math.random() < .03 });
+            if (i % 10 === 0) {
+                const seen = await t.readHost();
+                for (const name of [DRAFTS, HOME_DRAFTS]) for (const mine of [0, 1, 2].map(n => `${i % 2}-${n}`)) {
+                    if (seen[name]?.[mine] !== expected[name][mine]) wrongReads++;
+                }
+            }
+            if (Math.random() < .1) await sleep(Math.random() * 120);
+        }
+        check(wrongReads === 0, "a tab always reads its own latest drafts", wrongReads);
+        await Promise.all(tabs.map(t => t.flush())); await sleep(150);
+        const disk = await readHost();
+        const sorted = state => ({ theme: state.theme, d: Object.entries(state[DRAFTS]).sort(), h: Object.entries(state[HOME_DRAFTS]).sort() });
+        check(same(sorted(disk), sorted(expected)), "500 saves, final state identical", { disk: sorted(disk), expected: sorted(expected) });
+        const [a, b] = tabs.map(t => t.stats());
+        check(a.written + b.written < a.requested + b.requested, `${a.requested + b.requested} requested, ${a.written + b.written} written`);
+        tabs.forEach(t => t.close());
+    },
+};
+
+async function runAll() {
+    for (const [name, test] of Object.entries(TESTS)) {
+        const title = document.createElement("h3");
+        title.textContent = name;
+        log.append(title);
+        forgetStashes();
+        try { await test(); } catch (error) { check(false, `${name}: threw`, String(error?.stack ?? error)); }
+        document.querySelectorAll("iframe").forEach(frame => frame.remove());
+    }
+    window.__result__ = { pass, fail: failures.length, failures };
+    if (location.search === "?auto") fetch("/result", { method: "POST", body: JSON.stringify(window.__result__) });
+}
+location.search === "?tab" ? beTab() : runAll();
+</script>
+</html>
