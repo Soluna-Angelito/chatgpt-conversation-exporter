@@ -1,6 +1,6 @@
 # ChatGPT Conversation Exporter
 
-[![Version](https://img.shields.io/badge/version-3.0.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-3.0.1-blue.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Tampermonkey](https://img.shields.io/badge/Tampermonkey-compatible-brightgreen.svg)](https://www.tampermonkey.net/)
 [![ChatGPT](https://img.shields.io/badge/ChatGPT-chatgpt.com-74aa9c.svg)](https://chatgpt.com)
@@ -26,7 +26,7 @@ The button is **grey** when nothing is captured yet, **amber** for a partly load
 
 ### Long paste
 
-Choose what happens to a paste of 10,000 or more characters: keep it inline, let ChatGPT attach it, or ask each time. See [Long-Paste Control](#long-paste-control).
+Choose what happens to a paste of 5,000 or more characters: keep it inline, let ChatGPT attach it, or ask each time. See [Long-Paste Control](#long-paste-control).
 
 ### Disk writes
 
@@ -55,19 +55,19 @@ Open a conversation, click the round button, and choose a format.
 
 ## Long-Paste Control
 
-ChatGPT normally converts a single plain-text paste of 10,000 or more UTF-16 characters into a "Pasted text" attachment. The export panel and Tampermonkey menu provide three modes:
+ChatGPT normally converts a single paste of 5,000 or more UTF-16 characters into a "Pasted text" attachment. The export panel and Tampermonkey menu provide three modes:
 
 | Mode | Behavior |
 |------|----------|
-| **Keep inline** | Inserts the text into the composer in safe sub-threshold chunks. This is the default. |
+| **Keep inline** | Puts the plain text into the composer, unchanged and in one go. This is the default. |
 | **Attach file** | Leaves ChatGPT's native long-paste behavior unchanged. |
 | **Ask me** | Prompts once for each long paste. |
 
 The interception only applies to plain text pasted into ChatGPT's main ProseMirror composer. File-containing clipboard data and ordinary input or textarea fields are left untouched. Clipboard text is not logged, stored, or transmitted by the userscript.
 
-Use the pencil button beside the mode selector to adjust the detected threshold and replay chunk size if ChatGPT changes its boundary. `Alt+Ctrl+V` (or `Alt+Cmd+V`) inverts the current behavior for one paste.
+Use the pencil button below the mode selector to change what counts as a long paste, should ChatGPT move its limit. `Alt+Ctrl+V` (or `Alt+Cmd+V`) inverts the current behavior for one paste.
 
-If ChatGPT changes its editor behavior, the userscript probes smaller replay chunks and then the browser's native `insertText` editing command. A successful fallback is remembered for later pastes; **Reset paste calibration** in the Tampermonkey menu restores the defaults.
+The script uses ChatGPT's own exception: a paste stays text while Shift is down. If ChatGPT drops that rule, the text is pasted in smaller pieces, and as a last resort typed by the browser, which is slow. A message tells you when that happens; reloading the page starts over with the fast way.
 
 ## Export Format Details
 

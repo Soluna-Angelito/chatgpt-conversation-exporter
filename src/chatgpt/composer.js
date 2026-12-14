@@ -1,5 +1,7 @@
-/* Finding the message box. If long pastes stop being intercepted after a
-   ChatGPT update, start here. */
+/* Finding the message box, and how it treats a paste. If long pastes stop being
+   intercepted after a ChatGPT update, start here. */
+
+import { w } from "../core/env.js";
 
 /* Most specific first. The last one survives a rename of the composer, yet can
    only match a ProseMirror editor inside a form. */
@@ -23,6 +25,16 @@ export function queryComposer() {
         if (found) return found;
     }
     return null;
+}
+
+/* ChatGPT leaves a paste inline, however long, if Shift is down at that moment.
+   It follows the modifier keys through key events on the window. Ours go to the
+   document, so that the editor and its shortcuts never see them. */
+export function withShiftHeld(action) {
+    const shift = (type, shiftKey) => document.dispatchEvent(
+        new w.KeyboardEvent(type, { key: "Shift", code: "ShiftLeft", shiftKey, bubbles: true, composed: true }));
+    shift("keydown", true);
+    try { action(); } finally { shift("keyup", false); }
 }
 
 /* The composer an event happened in, or null if it happened anywhere else. */

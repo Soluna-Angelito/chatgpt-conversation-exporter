@@ -1,40 +1,47 @@
-/* Putting a long text into the composer piece by piece, each piece a synthetic
-   paste small enough for ChatGPT to leave alone. The history behind the caution
-   here is in docs/lessons.md. */
+/* Putting a long text into the composer as ordinary text: in one paste if
+   ChatGPT allows it, in pieces if not. The history behind the caution here is in
+   docs/lessons.md. */
 
 import { w } from "../../core/env.js";
 import { reasonOf } from "../../core/log.js";
-import { queryComposer } from "../../chatgpt/composer.js";
+import { queryComposer, withShiftHeld } from "../../chatgpt/composer.js";
 import { chunkEnd } from "./chunks.js";
-import { effectiveChunkSize, pasteLog, pasteSettings } from "./settings.js";
+import { pasteLog } from "./settings.js";
 
-const SMALLER_CHUNKS = [3000, 500];     // tried when ChatGPT's limit seems to have moved down
+/* Fastest first. Every step but the first is for a ChatGPT that has changed. */
+const STEPS = [
+    { by: "paste", size: Infinity },
+    { by: "paste", size: 4500 },        // below the 5,000 at which ChatGPT attaches
+    { by: "paste", size: 500 },
+    { by: "insertText", size: 4500 },   // slow: the browser types it line by line
+];
 const FIRST_TRY_MS = 1500;              // generous: slow must not be mistaken for broken
 const NEXT_TRY_MS = 800;
 
 const replayedEvents = new WeakSet();
+let firstStep = 0;                      // the fastest one not yet refused on this page
 
-export const replayState = { busy: false, lastFailure: null };
+export const replayState = { busy: false, lastFailure: null, get step() { return STEPS[firstStep]; } };
 export const isReplayedPaste = event => replayedEvents.has(event);
+export const forgetRefusals = () => { firstStep = 0; };
 
-/* Resolves to { chunks, learned } once everything has been handed over.
-   `learned` holds settings that had to change for it to work, or null. */
+/* Resolves to { pieces, refused } once everything has been handed over.
+   `refused` says that ChatGPT did not take the text the way it used to. */
 export async function replayInline(editor, text) {
     replayState.busy = true;
+    const startedAt = performance.now();
     try {
-        const { step, end } = await deliverFirst(editor, text);
-        const learned = rememberWhatWorked(step);
-
-        let chunks = 1;
-        for (let start = end; start < text.length; chunks++) {
+        const { step, end, refused } = await deliverFirst(editor, text);
+        let pieces = 1;
+        for (let start = end; start < text.length; pieces++) {
             const next = chunkEnd(text, start, step.size);
-            deliver(focusedComposer(editor), text.slice(start, next), step.strategy);
+            deliver(focusedComposer(editor), text.slice(start, next), step.by);
             start = next;
             await nextFrame();
         }
-        pasteLog.note(`replayed ${text.length} units in ${chunks} chunk(s) via ${step.strategy}`);
+        pasteLog.note(`${text.length} units in ${pieces} piece(s) via ${step.by}, ${Math.round(performance.now() - startedAt)} ms`);
         replayState.lastFailure = null;
-        return { chunks, learned };
+        return { pieces, refused };
     } catch (error) {
         replayState.lastFailure = { at: new Date().toISOString(), reason: reasonOf(error) };
         throw error;
@@ -43,41 +50,28 @@ export async function replayInline(editor, text) {
     }
 }
 
-/* The first piece doubles as a probe. If it does not arrive, ChatGPT changed:
-   try smaller pieces, then the browser's own insertText command. */
+/* The first piece doubles as a probe: if it does not arrive, take the next step.
+   What was refused is remembered for this page only, never stored. */
 async function deliverFirst(editor, text) {
-    const size = effectiveChunkSize();
-    const insert = { strategy: "insertText", size };
-    const steps = pasteSettings.value.strategy === "insertText" ? [insert] : [
-        { strategy: "paste", size },
-        ...SMALLER_CHUNKS.filter(smaller => smaller < size).map(smaller => ({ strategy: "paste", size: smaller })),
-        insert,
-    ];
-
-    for (const [attempt, step] of steps.entries()) {
+    const startStep = firstStep;
+    for (let i = startStep; i < STEPS.length; i++) {
+        const step = STEPS[i];
         const composer = focusedComposer(editor);
         const end = chunkEnd(text, 0, step.size);
-        const chunk = text.slice(0, end);
+        const piece = text.slice(0, end);
         const before = { text: composer.textContent, selected: selectedLength(composer) };
-        deliver(composer, chunk, step.strategy);
-        if (await landed(composer, before, chunk, attempt ? NEXT_TRY_MS : FIRST_TRY_MS)) return { step, end };
-        pasteLog.note(`no reaction to ${step.strategy} with ${step.size} units`);
+        deliver(composer, piece, step.by);
+        if (await landed(composer, before, piece, i === startStep ? FIRST_TRY_MS : NEXT_TRY_MS)) {
+            firstStep = i;
+            return { step, end, refused: i > startStep };
+        }
+        pasteLog.warn(`ChatGPT did not take ${piece.length} units via ${step.by}`);
     }
     throw new Error("the composer accepted neither a replayed paste nor insertText");
 }
 
-/* So that a changed ChatGPT costs one slow paste, not every paste from then on. */
-function rememberWhatWorked({ strategy, size }) {
-    const learned = {};
-    if (strategy === "insertText" && pasteSettings.value.strategy !== "insertText") learned.strategy = strategy;
-    if (strategy === "paste" && size < effectiveChunkSize()) learned.chunkSize = size;
-    if (!Object.keys(learned).length) return null;
-    pasteSettings.set(learned);
-    return learned;
-}
-
-function deliver(composer, text, strategy) {
-    if (strategy === "insertText") {
+function deliver(composer, text, by) {
+    if (by === "insertText") {
         document.execCommand("insertText", false, text);
         return;
     }
@@ -85,7 +79,7 @@ function deliver(composer, text, strategy) {
     data.setData("text/plain", text);
     const event = new w.ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true, composed: true });
     replayedEvents.add(event);
-    composer.dispatchEvent(event);
+    withShiftHeld(() => composer.dispatchEvent(event));
 }
 
 /* ChatGPT may re-render the composer halfway through; carry on in the new one. */
@@ -113,26 +107,28 @@ function selectedLength(composer) {
     return composer.contains(range.commonAncestorContainer) ? range.toString().length : 0;
 }
 
-/* React may flush a synthetic paste several frames later, so keep looking. */
-async function landed(composer, before, chunk, timeoutMs) {
+/* React may flush a synthetic paste several frames later, so keep looking; if it
+   replaced the composer meanwhile, look in the new one. */
+async function landed(editor, before, piece, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
-    while (!hasArrived(composer, before, chunk)) {
-        if (!composer.isConnected || Date.now() >= deadline) return false;
+    for (;;) {
+        const composer = editor.isConnected ? editor : queryComposer();
+        if (composer && hasArrived(composer, before, piece)) return true;
+        if (Date.now() >= deadline) return false;
         await new Promise(resolve => setTimeout(resolve, 40));
     }
-    return true;
 }
 
 /* "Longer than before" is not enough: pasting over a selection can leave the
    text as long as it was, or shorter. Compare with what would remain if the
    selection had only been deleted. An exact comparison is impossible, because
    ProseMirror turns newlines into blocks. */
-function hasArrived(composer, before, chunk) {
+function hasArrived(composer, before, piece) {
     const now = composer.textContent;
     if (now !== before.text) return now.length > before.text.length - before.selected;
     // A selection replaced by the same text: only the selection itself is gone.
     const squash = text => text.replace(/\s+/g, "");
-    return before.selected > 0 && selectedLength(composer) === 0 && squash(now).includes(squash(chunk));
+    return before.selected > 0 && selectedLength(composer) === 0 && squash(now).includes(squash(piece));
 }
 
 function nextFrame() {

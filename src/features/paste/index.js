@@ -1,8 +1,8 @@
 /* Deciding what happens to a long paste.
 
-   ChatGPT's composer turns a single paste of 10,000 or more characters into a
-   file attachment. It looks at each paste event on its own, so we take the long
-   one away before ChatGPT sees it and replay it as several short ones. */
+   ChatGPT's composer turns a paste of 5,000 or more characters into a file
+   attachment, unless Shift is down. So we take the long one away before ChatGPT
+   sees it and paste its plain text again in a way that stays inline. */
 
 import { SCRIPT_NAME, w } from "../../core/env.js";
 import { reasonOf } from "../../core/log.js";
@@ -11,8 +11,8 @@ import { iconButton, section, segmented } from "../../ui/controls.js";
 import { h } from "../../ui/dom.js";
 import { toast } from "../../ui/toast.js";
 import { splitText } from "./chunks.js";
-import { isReplayedPaste, replayInline, replayState } from "./replay.js";
-import { PASTE_DEFAULTS, PASTE_MODES, effectiveChunkSize, pasteLog, pasteSettings } from "./settings.js";
+import { forgetRefusals, isReplayedPaste, replayInline, replayState } from "./replay.js";
+import { PASTE_DEFAULTS, PASTE_MODES, pasteLog, pasteSettings } from "./settings.js";
 
 const ALT_VALID_MS = 1500;
 let altPressedAt = 0;
@@ -36,10 +36,10 @@ function takeAltOverride() {
 /* The text to keep inline, or null to leave this paste to ChatGPT. */
 function textToTakeOver(event) {
     const data = event.clipboardData;
-    const { threshold, mode, maxInline } = pasteSettings.value;
+    const { longFrom, mode, maxInline } = pasteSettings.value;
     if (!data || data.files?.length || Array.from(data.types ?? []).includes("Files")) return null;
     const text = data.getData("text/plain");
-    if (text.length < threshold || !composerOf(event)) return null;
+    if (text.length < longFrom || !composerOf(event)) return null;
 
     let choice = mode;
     if (takeAltOverride()) choice = mode === "inline" ? "native" : "inline";
@@ -82,28 +82,19 @@ function onPaste(event) {
 
 async function keepInline(composer, text) {
     try {
-        const { chunks, learned } = await replayInline(composer, text);
-        if (learned?.strategy) say("ChatGPT stopped accepting replayed pastes — switched to the insert fallback.");
-        if (learned?.chunkSize) say(`ChatGPT's paste limit appears to have moved — chunk size lowered to ${count(learned.chunkSize)}.`);
-        say(`Kept ${count(text.length)} characters inline${chunks > 1 ? ` (${chunks} chunks)` : ""}.`, "success");
+        const { pieces, refused } = await replayInline(composer, text);
+        if (refused) say("ChatGPT handles pastes differently now, so a slower way was used. If a “Pasted text” file appeared as well, remove it.");
+        say(`Kept ${count(text.length)} characters inline${pieces > 1 ? ` (${pieces} pieces)` : ""}.`, "success");
     } catch (error) {
         pasteLog.warn(`inline paste failed: ${reasonOf(error)}`);
         say(`Inline paste failed — ${reasonOf(error)}. Clipboard is unchanged, press Ctrl+V again.`, "error");
     }
 }
 
-function askForLimits() {
-    const { threshold, chunkSize } = pasteSettings.value;
-    const newThreshold = w.prompt("Threshold — the length at which ChatGPT converts a paste to a file.\n"
-        + `Normally ${PASTE_DEFAULTS.threshold}; only change this if ChatGPT's limit moves.`, threshold);
-    if (newThreshold === null) return;
-    const newChunkSize = w.prompt("Replay chunk size (kept below the threshold automatically).", chunkSize);
-    pasteSettings.set({ threshold: newThreshold, chunkSize: newChunkSize ?? chunkSize });
-}
-
-function resetCalibration() {
-    pasteSettings.set({ chunkSize: PASTE_DEFAULTS.chunkSize, strategy: PASTE_DEFAULTS.strategy });
-    toast("Chunk size and delivery strategy reset to defaults.");
+function askForLimit() {
+    const answer = w.prompt("How long is a long paste, in characters?\n"
+        + `ChatGPT attaches from ${PASTE_DEFAULTS.longFrom}; only change this if its limit moves.`, pasteSettings.value.longFrom);
+    if (answer !== null) pasteSettings.set({ longFrom: answer });
 }
 
 export const pasteFeature = {
@@ -118,13 +109,13 @@ export const pasteFeature = {
     status: () => ({ line: `Long paste: ${PASTE_MODES[pasteSettings.value.mode].label}` }),
 
     panel() {
-        const { mode, threshold, maxInline } = pasteSettings.value;
+        const { mode, longFrom, maxInline } = pasteSettings.value;
         return { el: section({ icon: "paste", title: "Long paste" },
             segmented(Object.entries(PASTE_MODES).map(([value, { label }]) => [value, label]), mode, next => pasteSettings.set({ mode: next })),
             h("p", { class: "hint" }, PASTE_MODES[mode].hint),
             h("div", { class: "footnote" },
-                h("span", {}, `threshold ${count(threshold)} · chunks of ${count(effectiveChunkSize())}${maxInline ? ` · cap ${count(maxInline)}` : ""}`),
-                iconButton("edit", "Change the threshold and chunk size", askForLimits))) };
+                h("span", {}, `from ${count(longFrom)} characters${maxInline ? ` · cap ${count(maxInline)}` : ""}`),
+                iconButton("edit", "Change what counts as a long paste", askForLimit))) };
     },
 
     shortcuts: [["Alt+Ctrl+V", "invert one paste"]],
@@ -133,7 +124,6 @@ export const pasteFeature = {
         ...Object.entries(PASTE_MODES).map(([mode, { label }]) =>
             [`Long paste: ${pasteSettings.value.mode === mode ? "●" : "○"} ${label}`, () => pasteSettings.set({ mode })]),
         [`${pasteSettings.value.debug ? "☑" : "☐"} Paste diagnostics in console`, () => pasteSettings.set({ debug: !pasteSettings.value.debug })],
-        ["Reset paste calibration", resetCalibration],
     ],
 
     report() {
@@ -141,7 +131,7 @@ export const pasteFeature = {
         return {
             settings: pasteSettings.value,
             composer: composer && { matchedBy: composerSelectorFor(composer), tag: composer.tagName, editable: composer.isContentEditable },
-            lastFailure: replayState.lastFailure,
+            step: { ...replayState.step, size: String(replayState.step.size) }, lastFailure: replayState.lastFailure,
             notes: [...pasteLog.notes],
         };
     },
@@ -150,6 +140,7 @@ export const pasteFeature = {
         get busy() { return replayState.busy; },
         get settings() { return pasteSettings.value; },
         set: patch => pasteSettings.set(patch),
-        isReplayedPaste, splitText,
+        get step() { return replayState.step; },
+        forgetRefusals, isReplayedPaste, splitText,
     },
 };

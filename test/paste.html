@@ -43,8 +43,8 @@
 <div class="sub">
   A stand-in for the ChatGPT composer: a ProseMirror-shaped <code>contenteditable</code> inside a
   <code>&lt;form&gt;</code>, plus a capture-phase handler on the app root that turns any single paste of
-  10,000+ UTF-16 units into a “Pasted text” attachment — the behaviour the userscript has to be able
-  to switch off. The real <code>.user.js</code> is loaded unmodified and drives itself.
+  5,000+ UTF-16 units into a “Pasted text” attachment unless Shift is down — the behaviour the
+  userscript has to be able to switch off. The real <code>.user.js</code> is loaded unmodified and drives itself.
 </div>
 
 <div class="card">
@@ -98,8 +98,15 @@
 /* ══════════════════════════════════════════════════════════════════════
    1 · Mock ChatGPT
    ══════════════════════════════════════════════════════════════════════ */
-const DEFAULT_THRESHOLD = 10000;
+const DEFAULT_THRESHOLD = 5000;
 let mockThreshold = DEFAULT_THRESHOLD;
+
+/* ChatGPT follows the modifier keys through window listeners and leaves a paste
+   inline while Shift is down. `shiftRule` off: the day it stops doing so. */
+let shiftDown = false, shiftRule = true;
+for (const type of ["keydown", "keyup", "pointerdown"]) {
+  window.addEventListener(type, e => { shiftDown = e.shiftKey; }, true);
+}
 
 let editor = document.getElementById("prompt-textarea");
 const root      = document.getElementById("root");
@@ -107,7 +114,8 @@ const attBox    = document.getElementById("attachments");
 const logBox    = document.getElementById("log");
 const editfield = document.getElementById("editfield");
 
-const stats = { seen: 0, attachments: 0, chunks: [], replayed: 0, originals: 0 };
+const stats = { seen: 0, attachments: 0, chunks: [], replayed: 0, originals: 0, inputs: 0 };
+document.addEventListener("input", e => { if (e.target.closest?.("#prompt-textarea")) stats.inputs++; }, true);
 let verbose = true;
 
 function log(msg) { logBox.textContent += msg + "\n"; logBox.scrollTop = logBox.scrollHeight; }
@@ -124,7 +132,7 @@ root.addEventListener("paste", e => {
   const text = dt.getData("text/plain");
   if (!text) return;
   vlog(`    ChatGPT handler saw ${text.length} units`);
-  if (text.length >= mockThreshold) {
+  if (text.length >= mockThreshold && !(shiftRule && shiftDown)) {
     e.preventDefault();
     e.stopPropagation();                            // ProseMirror never sees it
     stats.attachments++;
@@ -184,7 +192,7 @@ function resetAll() {
   editor.textContent = "";
   attBox.innerHTML = "";
   stats.seen = 0; stats.attachments = 0; stats.chunks = [];
-  stats.replayed = 0; stats.originals = 0;
+  stats.replayed = 0; stats.originals = 0; stats.inputs = 0;
   renderManual();
 }
 
@@ -192,19 +200,21 @@ function resetAll() {
    2 · Payloads
    ══════════════════════════════════════════════════════════════════════ */
 const PAYLOADS = {
-  "ascii 9,999":        () => "a".repeat(9999),
-  "ascii 10,000":       () => "a".repeat(10000),
+  "ascii 4,999":        () => "a".repeat(4999),
+  "ascii 5,000":        () => "a".repeat(5000),
   "ascii 20,000":       () => "The quick brown fox. ".repeat(1000).slice(0, 20000),
+  "ascii 3,000":        () => "b".repeat(3000),
   "ascii 6,000":        () => "b".repeat(6000),
-  "korean 9,999":       () => "가".repeat(9999),
+  "korean 4,999":       () => "가".repeat(4999),
   "korean 12,000":      () => "가나다라마".repeat(2400),
-  "emoji 4,999 glyphs": () => "😀".repeat(4999),
+  "emoji 2,499 glyphs": () => "😀".repeat(2499),
   "emoji 6,000 glyphs": () => "😀".repeat(6000),
   "multiline 60k":      () => Array.from({length:1200},(_,i)=>`Line ${i}: ${"lorem ipsum dolor ".repeat(2)}`).join("\n"),
   "paragraphs 40k":     () => Array.from({length:400},(_,i)=>`Para ${i}. ${"sentence words here ".repeat(5)}`).join("\n\n"),
   "no-break 40k":       () => "z".repeat(40000),
   "mixed 30k":          () => "한글 abc 😀 \n".repeat(2500),
   "200k stress":        () => "lorem ipsum dolor sit amet ".repeat(7500),
+  "notes 180k":         () => Array.from({length:1500},(_,i)=> i % 3 ? `- 항목 ${i}: ${"수익률 factor ".repeat(14)}` : "").join("\n"),
 };
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -288,24 +298,27 @@ const S = () => window.__cce__?.paste;
 const INLINE  = { kind: "inline",  label: "inline, exact" };
 const ATTACH  = { kind: "attach",  label: "attachment" };
 const IGNORED = { kind: "ignored", label: "not intercepted" };
-/* recovered: the text still lands in full, after the replay notices the
-   mechanism changed and re-calibrates itself */
-const INLINE_ADAPTED  = { kind: "adapted",  label: "recovers, smaller chunks" };
+/* recovered: ChatGPT changed, the text still lands in full, in a slower way */
+const INLINE_ADAPTED  = { kind: "adapted",  label: "recovers, in pieces" };
 const INLINE_FALLBACK = { kind: "fallback", label: "recovers via insertText" };
 
 const CASES = [
+  { name: "what 3.0 and older stored is dropped", mode: "—", expect: { label: "mode kept, rest at default" },
+    check: () => ({ ok: startSettings === '{"mode":"inline","longFrom":5000,"maxInline":0,"toasts":true,"debug":false}',
+                    observed: startSettings }) },
+
   /* ── ChatGPT's own behaviour, reproduced untouched in native mode ── */
-  { name: "ascii 9,999 (under threshold)", mode: "native", payload: "ascii 9,999",  expect: INLINE },
-  { name: "ascii 10,000 (at threshold)",   mode: "native", payload: "ascii 10,000", expect: ATTACH },
+  { name: "ascii 4,999 (under threshold)", mode: "native", payload: "ascii 4,999",  expect: INLINE },
+  { name: "ascii 5,000 (at threshold)",    mode: "native", payload: "ascii 5,000",  expect: ATTACH },
   { name: "ascii 20,000",                  mode: "native", payload: "ascii 20,000", expect: ATTACH },
-  { name: "korean 9,999",                  mode: "native", payload: "korean 9,999", expect: INLINE },
-  { name: "emoji 4,999 (9,998 units)",     mode: "native", payload: "emoji 4,999 glyphs", expect: INLINE },
+  { name: "korean 4,999",                  mode: "native", payload: "korean 4,999", expect: INLINE },
+  { name: "emoji 2,499 (4,998 units)",     mode: "native", payload: "emoji 2,499 glyphs", expect: INLINE },
   { name: "emoji 6,000 (12,000 units)",    mode: "native", payload: "emoji 6,000 glyphs", expect: ATTACH },
-  { name: "two separate 6,000 pastes",     mode: "native", payload: "ascii 6,000", twice: true, expect: INLINE },
+  { name: "two separate 3,000 pastes",     mode: "native", payload: "ascii 3,000", twice: true, expect: INLINE },
 
   /* ── feature switched off: everything stays inline, byte-exact ── */
-  { name: "ascii 9,999",                   mode: "inline", payload: "ascii 9,999",  expect: INLINE },
-  { name: "ascii 10,000",                  mode: "inline", payload: "ascii 10,000", expect: INLINE },
+  { name: "ascii 4,999 is not touched",    mode: "inline", payload: "ascii 4,999",  expect: IGNORED },
+  { name: "ascii 5,000",                   mode: "inline", payload: "ascii 5,000",  expect: INLINE },
   { name: "ascii 20,000",                  mode: "inline", payload: "ascii 20,000", expect: INLINE },
   { name: "korean 12,000",                 mode: "inline", payload: "korean 12,000", expect: INLINE },
   { name: "emoji 6,000 (surrogate pairs)", mode: "inline", payload: "emoji 6,000 glyphs", expect: INLINE },
@@ -314,6 +327,7 @@ const CASES = [
   { name: "no-break 40k (one long word)",  mode: "inline", payload: "no-break 40k", expect: INLINE },
   { name: "mixed script 30k",              mode: "inline", payload: "mixed 30k",    expect: INLINE },
   { name: "200k stress",                   mode: "inline", payload: "200k stress",  expect: INLINE },
+  { name: "notes 180k",                    mode: "inline", payload: "notes 180k",   expect: INLINE },
   { name: "rich clipboard (html + text)",  mode: "inline", payload: "ascii 20,000", html: true, expect: INLINE },
 
   /* ── things the script must keep its hands off ── */
@@ -330,52 +344,62 @@ const CASES = [
   /* ── settings ── */
   { name: "inline cap 15,000 hands back",  mode: "inline", payload: "ascii 20,000",
     settings: { maxInline: 15000 }, expect: ATTACH },
-  { name: "threshold lowered to 5,000",    mode: "inline", payload: "ascii 6,000",
-    settings: { threshold: 5000, chunkSize: 4000 }, mockThreshold: 5000, expect: INLINE },
-  { name: "composer replaced mid-replay",  mode: "inline", payload: "200k stress",
-    rerender: true, expect: INLINE },
+  { name: "long paste set to 2,000",       mode: "inline", payload: "ascii 3,000",
+    settings: { longFrom: 2000 }, mockThreshold: 2000, expect: INLINE },
+  { name: "composer replaced while pasting in pieces", mode: "inline", payload: "200k stress",
+    shiftRule: false, rerender: 1700, expect: INLINE_ADAPTED },
+  { name: "composer replaced before a late flush", mode: "inline", payload: "ascii 20,000",
+    editorMode: "deferred", rerender: 440, stableMs: 900, expect: INLINE },
 
   /* ── regressions: the three ways the replay can be told "no" ──
      Every one of these used to surface as "Inline paste failed".        */
   { name: "editor flushes several frames late", mode: "inline", payload: "ascii 20,000",
     editorMode: "deferred", stableMs: 900, expect: INLINE },
-  { name: "ChatGPT limit drops below our chunk size", mode: "inline", payload: "ascii 20,000",
-    mockThreshold: 5000, expect: INLINE_ADAPTED },
+  { name: "Shift no longer keeps a paste inline", mode: "inline", payload: "ascii 20,000",
+    shiftRule: false, expect: INLINE_ADAPTED },
+  { name: "… and the limit drops as well", mode: "inline", payload: "ascii 20,000",
+    shiftRule: false, mockThreshold: 2000, attached: 2, expect: INLINE_ADAPTED },
+  { name: "… the next paste attaches nothing more", mode: "inline", payload: "ascii 20,000",
+    shiftRule: false, twice: true, expect: INLINE_ADAPTED },
   { name: "synthetic pastes stop working entirely", mode: "inline", payload: "ascii 20,000",
     editorMode: "reject", expect: INLINE_FALLBACK },
 
   /* ── pasting over a selection: the composer can shrink or stay the same
-     length although the paste worked. This used to insert the first chunk
-     twice and lower the chunk size for good.                            */
+     length although the paste worked. This used to insert the first piece
+     twice, and to switch to a slower way for good.                      */
   { name: "replace a selected 20,000 draft", mode: "inline", payload: "ascii 20,000",
     prefill: { selected: () => "x".repeat(20000) }, expect: INLINE },
-  { name: "replace a selection exactly one chunk long", mode: "inline", payload: "no-break 40k",
-    prefill: { selected: () => "x".repeat(9000) }, expect: INLINE },
+  { name: "replace a selection exactly as long", mode: "inline", payload: "no-break 40k",
+    prefill: { selected: () => "x".repeat(40000) }, expect: INLINE },
   { name: "replace part of a draft, keep the rest", mode: "inline", payload: "ascii 20,000",
     prefill: { keep: "KEEP THIS ", selected: () => "x".repeat(15000) }, expect: INLINE },
-  { name: "re-paste over an identical first chunk", mode: "inline", payload: "ascii 20,000",
-    prefill: { selected: t => S().splitText(t, 9000)[0] }, expect: INLINE },
+  { name: "re-paste over the same text", mode: "inline", payload: "ascii 20,000",
+    prefill: { selected: t => t }, expect: INLINE },
   { name: "replace a selection, editor flushes late", mode: "inline", payload: "ascii 20,000",
     prefill: { selected: () => "x".repeat(20000) }, editorMode: "deferred", stableMs: 900, expect: INLINE },
-  { name: "replace a selection after the limit dropped", mode: "inline", payload: "ascii 20,000",
-    prefill: { selected: () => "x".repeat(20000) }, mockThreshold: 5000, expect: INLINE_ADAPTED },
+  { name: "replace a selection when Shift no longer helps", mode: "inline", payload: "ascii 20,000",
+    prefill: { selected: () => "x".repeat(20000) }, shiftRule: false, expect: INLINE_ADAPTED },
 ];
 
+let startSettings;
+
 async function runCase(c) {
+  if (c.check) return c.check();
   resetAll();
   const before = S().settings;
   S().set(Object.assign(
-    { mode: c.mode, threshold: DEFAULT_THRESHOLD, chunkSize: 9000, maxInline: 0, toasts: false },
+    { mode: c.mode, longFrom: DEFAULT_THRESHOLD, maxInline: 0, toasts: false },
     c.settings || {}));
+  S().forgetRefusals();                 // as after a reload
   mockThreshold = c.mockThreshold || DEFAULT_THRESHOLD;
   editorMode = c.editorMode || "normal";
+  shiftRule = c.shiftRule ?? true;
 
   const text = c.payload ? PAYLOADS[c.payload]() : null;
   const target = c.target === "edit" ? editfield : editor;
   if (target === editor) focusComposerEnd(); else editfield.focus();
   const keep = c.prefill?.keep || "";
   if (c.prefill) prefillComposer(keep, c.prefill.selected(text));
-  const sizeBefore = S().settings.chunkSize;
 
   const realConfirm = window.confirm;
   if (c.confirm !== undefined) window.confirm = () => c.confirm;
@@ -399,7 +423,7 @@ async function runCase(c) {
         attachEditor(clone);
         editor = clone;
         vlog("    composer node replaced");
-      }, 120);
+      }, c.rerender);
     }
 
     await settle(40000, c.stableMs || 200);
@@ -408,37 +432,39 @@ async function runCase(c) {
     window.confirm = realConfirm;
     mockThreshold = DEFAULT_THRESHOLD;
     editorMode = "normal";
+    shiftRule = true;
   }
 
-  const after = S().settings;          // capture before the restore below
+  const step = S().step;
   const got = editor.textContent;
   const expectedText = c.twice ? text + text : c.prefill ? keep + text : text;
   let observed, ok;
 
   if (c.expect.kind === "inline") {
-    ok = stats.attachments === 0 && got === expectedText && after.chunkSize === sizeBefore;
+    /* One paste, no typing: every `input` event counts as a keystroke for
+       ChatGPT, and 180 KB delivered that way took "forever".              */
+    const pieces = stats.chunks.length;
+    ok = stats.attachments === 0 && got === expectedText && pieces === (c.twice ? 2 : 1) && !stats.inputs && !shiftDown;
     observed = stats.attachments ? "attachment"
-      : after.chunkSize !== sizeBefore ? `${got.length}/${expectedText.length} chars, chunk size fell to ${after.chunkSize}`
-      : got === expectedText ? `exact, ${stats.chunks.length} chunk${stats.chunks.length === 1 ? "" : "s"}`
-      : `${got.length}/${expectedText.length} chars`;
+      : got !== expectedText ? `${got.length}/${expectedText.length} chars`
+      : shiftDown ? "exact, but Shift was left down"
+      : `exact, ${pieces} piece${pieces === 1 ? "" : "s"}, ${stats.inputs} keystrokes`;
   } else if (c.expect.kind === "attach") {
     ok = stats.attachments === 1 && got.length === 0 && stats.replayed === 0;
     observed = stats.replayed ? `replayed ${stats.replayed} chunks`
       : stats.attachments === 1 && !got.length ? "attachment"
       : stats.attachments ? `attachment + ${got.length} inline` : `inline ${got.length}`;
   } else if (c.expect.kind === "adapted") {
-    /* The oversized probe chunk is lost to an attachment — that is the cost
-       of discovering the limit moved — but the text itself must still arrive
-       in full, and the new chunk size must be remembered. */
-    ok = got === expectedText && after.chunkSize < 9000;
+    /* The refused attempt is lost to an attachment — that is the cost of
+       discovering the change — but once only, and the text itself must still
+       arrive in full. */
+    ok = got === expectedText && step.by === "paste" && step.size < Infinity
+      && stats.attachments === (c.attached ?? 1) && !stats.inputs;
     observed = got !== expectedText ? `${got.length}/${expectedText.length} chars`
-      : after.chunkSize < 9000 ? `exact, chunk size now ${after.chunkSize}`
-      : "exact but chunk size not learned";
+      : `exact, pieces of ${step.size} via ${step.by}, ${stats.attachments} attachment(s)`;
   } else if (c.expect.kind === "fallback") {
-    ok = got === expectedText && after.strategy === "insertText" && stats.attachments === 0;
-    observed = got !== expectedText ? `${got.length}/${expectedText.length} chars`
-      : after.strategy === "insertText" ? "exact via insertText"
-      : "exact but strategy not learned";
+    ok = got === expectedText && step.by === "insertText" && stats.attachments === 0;
+    observed = got !== expectedText ? `${got.length}/${expectedText.length} chars` : `exact via ${step.by}`;
   } else {
     /* "not intercepted" means the userscript never took the event away:
        the original reached the probe listener and no replay chunk was fired.
@@ -505,7 +531,7 @@ document.getElementById("clear").onclick = () => {
    ══════════════════════════════════════════════════════════════════════ */
 let manualPayload = "";
 const payBox = document.getElementById("payloads");
-for (const name of ["ascii 9,999", "ascii 20,000", "korean 12,000", "emoji 6,000 glyphs", "multiline 60k"]) {
+for (const name of ["ascii 4,999", "ascii 20,000", "korean 12,000", "emoji 6,000 glyphs", "multiline 60k"]) {
   const b = document.createElement("button");
   b.textContent = name;
   b.onclick = () => {
@@ -555,7 +581,10 @@ function renderManual() {
 /* ══════════════════════════════════════════════════════════════════════
    6 · Load the real userscript with GM shims
    ══════════════════════════════════════════════════════════════════════ */
-const gmStore = new Map();
+/* What 3.0 and older left behind after one failed paste: typing every long text
+   line by line from then on. It must not survive the update. */
+const gmStore = new Map([["__cce_paste__", JSON.stringify(
+  { mode: "inline", threshold: 10000, chunkSize: 9000, maxInline: 0, strategy: "insertText", toasts: true, debug: false })]]);
 window.unsafeWindow = window;
 window.GM_getValue = (k, d) => (gmStore.has(k) ? gmStore.get(k) : d);
 window.GM_setValue = (k, v) => gmStore.set(k, v);
@@ -582,6 +611,7 @@ function loadUserscript(url) {
 
 loadUserscript(SCRIPT_URL).then(() => {
   if (!S()) throw new Error("the script did not expose its test hook");
+  startSettings = JSON.stringify(S().settings);
 
   /* Probe listener, deliberately registered AFTER the userscript's own window
      capture listener: when the script intercepts a paste it calls

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Conversation Exporter
 // @namespace    chatgpt.conversation.exporter
-// @version      3.0.0
+// @version      3.0.1
 // @description  Export ChatGPT conversations (Raw JSON, Clean JSON, Markdown), keep long pastes inline instead of turning them into attachments, and stop ChatGPT rewriting megabytes to disk while you type.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -24,7 +24,7 @@
 /* Who we are, and the page we run in. */
 
 const SCRIPT_NAME = "ChatGPT Exporter";
-const VERSION = "3.0.0";
+const VERSION = "3.0.1";
 
 /* The page's own window. Hooks must be installed here: the sandbox's window is
    a different object, and patching that would not affect ChatGPT. */
@@ -1498,8 +1498,9 @@ const exporterFeature = {
 
 /* ───── src/chatgpt/composer.js ───── */
 
-/* Finding the message box. If long pastes stop being intercepted after a
-   ChatGPT update, start here. */
+/* Finding the message box, and how it treats a paste. If long pastes stop being
+   intercepted after a ChatGPT update, start here. */
+
 
 /* Most specific first. The last one survives a rename of the composer, yet can
    only match a ProseMirror editor inside a form. */
@@ -1523,6 +1524,16 @@ function queryComposer() {
         if (found) return found;
     }
     return null;
+}
+
+/* ChatGPT leaves a paste inline, however long, if Shift is down at that moment.
+   It follows the modifier keys through key events on the window. Ours go to the
+   document, so that the editor and its shortcuts never see them. */
+function withShiftHeld(action) {
+    const shift = (type, shiftKey) => document.dispatchEvent(
+        new w.KeyboardEvent(type, { key: "Shift", code: "ShiftLeft", shiftKey, bubbles: true, composed: true }));
+    shift("keydown", true);
+    try { action(); } finally { shift("keyup", false); }
 }
 
 /* The composer an event happened in, or null if it happened anywhere else. */
@@ -1578,66 +1589,65 @@ const PASTE_MODES = {
 
 const PASTE_DEFAULTS = {
     mode: "inline",
-    threshold: 10_000,      // where ChatGPT converts a paste, in UTF-16 units
-    chunkSize: 9_000,       // size of the replayed pieces
+    longFrom: 5_000,        // where ChatGPT starts to attach a paste, in UTF-16 units
     maxInline: 0,           // above this, leave the paste to ChatGPT; 0 = no limit
-    strategy: "auto",       // auto | insertText (learned when replayed pastes stop working)
     toasts: true,
     debug: false,
 };
 
+/* Versions up to 3.0 also stored `threshold`, `chunkSize` and `strategy`. They
+   described a ChatGPT that has since changed, so they are dropped on purpose. */
 const pasteSettings = createSettings("__cce_paste__", raw => ({
     mode: Object.hasOwn(PASTE_MODES, raw.mode) ? raw.mode : PASTE_DEFAULTS.mode,
-    threshold: clampInt(raw.threshold, 200, 10_000_000, PASTE_DEFAULTS.threshold),
-    chunkSize: clampInt(raw.chunkSize, 100, 10_000_000, PASTE_DEFAULTS.chunkSize),
+    longFrom: clampInt(raw.longFrom, 200, 10_000_000, PASTE_DEFAULTS.longFrom),
     maxInline: clampInt(raw.maxInline, 0, 100_000_000, PASTE_DEFAULTS.maxInline),
-    strategy: raw.strategy === "insertText" ? "insertText" : "auto",
     toasts: raw.toasts ?? true,
     debug: !!raw.debug,
 }));
-
-/* Whatever the settings say, a piece must stay below ChatGPT's threshold. */
-function effectiveChunkSize() {
-    const { chunkSize, threshold } = pasteSettings.value;
-    return Math.min(chunkSize, threshold - 1);
-}
 
 const pasteLog = createLog("paste", () => pasteSettings.value.debug);
 
 /* ───── src/features/paste/replay.js ───── */
 
-/* Putting a long text into the composer piece by piece, each piece a synthetic
-   paste small enough for ChatGPT to leave alone. The history behind the caution
-   here is in docs/lessons.md. */
+/* Putting a long text into the composer as ordinary text: in one paste if
+   ChatGPT allows it, in pieces if not. The history behind the caution here is in
+   docs/lessons.md. */
 
 
-const SMALLER_CHUNKS = [3000, 500];     // tried when ChatGPT's limit seems to have moved down
+/* Fastest first. Every step but the first is for a ChatGPT that has changed. */
+const STEPS = [
+    { by: "paste", size: Infinity },
+    { by: "paste", size: 4500 },        // below the 5,000 at which ChatGPT attaches
+    { by: "paste", size: 500 },
+    { by: "insertText", size: 4500 },   // slow: the browser types it line by line
+];
 const FIRST_TRY_MS = 1500;              // generous: slow must not be mistaken for broken
 const NEXT_TRY_MS = 800;
 
 const replayedEvents = new WeakSet();
+let firstStep = 0;                      // the fastest one not yet refused on this page
 
-const replayState = { busy: false, lastFailure: null };
+const replayState = { busy: false, lastFailure: null, get step() { return STEPS[firstStep]; } };
 const isReplayedPaste = event => replayedEvents.has(event);
+const forgetRefusals = () => { firstStep = 0; };
 
-/* Resolves to { chunks, learned } once everything has been handed over.
-   `learned` holds settings that had to change for it to work, or null. */
+/* Resolves to { pieces, refused } once everything has been handed over.
+   `refused` says that ChatGPT did not take the text the way it used to. */
 async function replayInline(editor, text) {
     replayState.busy = true;
+    const startedAt = performance.now();
     try {
-        const { step, end } = await deliverFirst(editor, text);
-        const learned = rememberWhatWorked(step);
-
-        let chunks = 1;
-        for (let start = end; start < text.length; chunks++) {
+        const { step, end, refused } = await deliverFirst(editor, text);
+        let pieces = 1;
+        for (let start = end; start < text.length; pieces++) {
             const next = chunkEnd(text, start, step.size);
-            deliver(focusedComposer(editor), text.slice(start, next), step.strategy);
+            deliver(focusedComposer(editor), text.slice(start, next), step.by);
             start = next;
             await nextFrame();
         }
-        pasteLog.note(`replayed ${text.length} units in ${chunks} chunk(s) via ${step.strategy}`);
+        pasteLog.note(`${text.length} units in ${pieces} piece(s) via ${step.by}, ${Math.round(performance.now() - startedAt)} ms`);
         replayState.lastFailure = null;
-        return { chunks, learned };
+        return { pieces, refused };
     } catch (error) {
         replayState.lastFailure = { at: new Date().toISOString(), reason: reasonOf(error) };
         throw error;
@@ -1646,41 +1656,28 @@ async function replayInline(editor, text) {
     }
 }
 
-/* The first piece doubles as a probe. If it does not arrive, ChatGPT changed:
-   try smaller pieces, then the browser's own insertText command. */
+/* The first piece doubles as a probe: if it does not arrive, take the next step.
+   What was refused is remembered for this page only, never stored. */
 async function deliverFirst(editor, text) {
-    const size = effectiveChunkSize();
-    const insert = { strategy: "insertText", size };
-    const steps = pasteSettings.value.strategy === "insertText" ? [insert] : [
-        { strategy: "paste", size },
-        ...SMALLER_CHUNKS.filter(smaller => smaller < size).map(smaller => ({ strategy: "paste", size: smaller })),
-        insert,
-    ];
-
-    for (const [attempt, step] of steps.entries()) {
+    const startStep = firstStep;
+    for (let i = startStep; i < STEPS.length; i++) {
+        const step = STEPS[i];
         const composer = focusedComposer(editor);
         const end = chunkEnd(text, 0, step.size);
-        const chunk = text.slice(0, end);
+        const piece = text.slice(0, end);
         const before = { text: composer.textContent, selected: selectedLength(composer) };
-        deliver(composer, chunk, step.strategy);
-        if (await landed(composer, before, chunk, attempt ? NEXT_TRY_MS : FIRST_TRY_MS)) return { step, end };
-        pasteLog.note(`no reaction to ${step.strategy} with ${step.size} units`);
+        deliver(composer, piece, step.by);
+        if (await landed(composer, before, piece, i === startStep ? FIRST_TRY_MS : NEXT_TRY_MS)) {
+            firstStep = i;
+            return { step, end, refused: i > startStep };
+        }
+        pasteLog.warn(`ChatGPT did not take ${piece.length} units via ${step.by}`);
     }
     throw new Error("the composer accepted neither a replayed paste nor insertText");
 }
 
-/* So that a changed ChatGPT costs one slow paste, not every paste from then on. */
-function rememberWhatWorked({ strategy, size }) {
-    const learned = {};
-    if (strategy === "insertText" && pasteSettings.value.strategy !== "insertText") learned.strategy = strategy;
-    if (strategy === "paste" && size < effectiveChunkSize()) learned.chunkSize = size;
-    if (!Object.keys(learned).length) return null;
-    pasteSettings.set(learned);
-    return learned;
-}
-
-function deliver(composer, text, strategy) {
-    if (strategy === "insertText") {
+function deliver(composer, text, by) {
+    if (by === "insertText") {
         document.execCommand("insertText", false, text);
         return;
     }
@@ -1688,7 +1685,7 @@ function deliver(composer, text, strategy) {
     data.setData("text/plain", text);
     const event = new w.ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true, composed: true });
     replayedEvents.add(event);
-    composer.dispatchEvent(event);
+    withShiftHeld(() => composer.dispatchEvent(event));
 }
 
 /* ChatGPT may re-render the composer halfway through; carry on in the new one. */
@@ -1716,26 +1713,28 @@ function selectedLength(composer) {
     return composer.contains(range.commonAncestorContainer) ? range.toString().length : 0;
 }
 
-/* React may flush a synthetic paste several frames later, so keep looking. */
-async function landed(composer, before, chunk, timeoutMs) {
+/* React may flush a synthetic paste several frames later, so keep looking; if it
+   replaced the composer meanwhile, look in the new one. */
+async function landed(editor, before, piece, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
-    while (!hasArrived(composer, before, chunk)) {
-        if (!composer.isConnected || Date.now() >= deadline) return false;
+    for (;;) {
+        const composer = editor.isConnected ? editor : queryComposer();
+        if (composer && hasArrived(composer, before, piece)) return true;
+        if (Date.now() >= deadline) return false;
         await new Promise(resolve => setTimeout(resolve, 40));
     }
-    return true;
 }
 
 /* "Longer than before" is not enough: pasting over a selection can leave the
    text as long as it was, or shorter. Compare with what would remain if the
    selection had only been deleted. An exact comparison is impossible, because
    ProseMirror turns newlines into blocks. */
-function hasArrived(composer, before, chunk) {
+function hasArrived(composer, before, piece) {
     const now = composer.textContent;
     if (now !== before.text) return now.length > before.text.length - before.selected;
     // A selection replaced by the same text: only the selection itself is gone.
     const squash = text => text.replace(/\s+/g, "");
-    return before.selected > 0 && selectedLength(composer) === 0 && squash(now).includes(squash(chunk));
+    return before.selected > 0 && selectedLength(composer) === 0 && squash(now).includes(squash(piece));
 }
 
 function nextFrame() {
@@ -1749,9 +1748,9 @@ function nextFrame() {
 
 /* Deciding what happens to a long paste.
 
-   ChatGPT's composer turns a single paste of 10,000 or more characters into a
-   file attachment. It looks at each paste event on its own, so we take the long
-   one away before ChatGPT sees it and replay it as several short ones. */
+   ChatGPT's composer turns a paste of 5,000 or more characters into a file
+   attachment, unless Shift is down. So we take the long one away before ChatGPT
+   sees it and paste its plain text again in a way that stays inline. */
 
 
 const ALT_VALID_MS = 1500;
@@ -1776,10 +1775,10 @@ function takeAltOverride() {
 /* The text to keep inline, or null to leave this paste to ChatGPT. */
 function textToTakeOver(event) {
     const data = event.clipboardData;
-    const { threshold, mode, maxInline } = pasteSettings.value;
+    const { longFrom, mode, maxInline } = pasteSettings.value;
     if (!data || data.files?.length || Array.from(data.types ?? []).includes("Files")) return null;
     const text = data.getData("text/plain");
-    if (text.length < threshold || !composerOf(event)) return null;
+    if (text.length < longFrom || !composerOf(event)) return null;
 
     let choice = mode;
     if (takeAltOverride()) choice = mode === "inline" ? "native" : "inline";
@@ -1822,28 +1821,19 @@ function onPaste(event) {
 
 async function keepInline(composer, text) {
     try {
-        const { chunks, learned } = await replayInline(composer, text);
-        if (learned?.strategy) say("ChatGPT stopped accepting replayed pastes — switched to the insert fallback.");
-        if (learned?.chunkSize) say(`ChatGPT's paste limit appears to have moved — chunk size lowered to ${count(learned.chunkSize)}.`);
-        say(`Kept ${count(text.length)} characters inline${chunks > 1 ? ` (${chunks} chunks)` : ""}.`, "success");
+        const { pieces, refused } = await replayInline(composer, text);
+        if (refused) say("ChatGPT handles pastes differently now, so a slower way was used. If a “Pasted text” file appeared as well, remove it.");
+        say(`Kept ${count(text.length)} characters inline${pieces > 1 ? ` (${pieces} pieces)` : ""}.`, "success");
     } catch (error) {
         pasteLog.warn(`inline paste failed: ${reasonOf(error)}`);
         say(`Inline paste failed — ${reasonOf(error)}. Clipboard is unchanged, press Ctrl+V again.`, "error");
     }
 }
 
-function askForLimits() {
-    const { threshold, chunkSize } = pasteSettings.value;
-    const newThreshold = w.prompt("Threshold — the length at which ChatGPT converts a paste to a file.\n"
-        + `Normally ${PASTE_DEFAULTS.threshold}; only change this if ChatGPT's limit moves.`, threshold);
-    if (newThreshold === null) return;
-    const newChunkSize = w.prompt("Replay chunk size (kept below the threshold automatically).", chunkSize);
-    pasteSettings.set({ threshold: newThreshold, chunkSize: newChunkSize ?? chunkSize });
-}
-
-function resetCalibration() {
-    pasteSettings.set({ chunkSize: PASTE_DEFAULTS.chunkSize, strategy: PASTE_DEFAULTS.strategy });
-    toast("Chunk size and delivery strategy reset to defaults.");
+function askForLimit() {
+    const answer = w.prompt("How long is a long paste, in characters?\n"
+        + `ChatGPT attaches from ${PASTE_DEFAULTS.longFrom}; only change this if its limit moves.`, pasteSettings.value.longFrom);
+    if (answer !== null) pasteSettings.set({ longFrom: answer });
 }
 
 const pasteFeature = {
@@ -1858,13 +1848,13 @@ const pasteFeature = {
     status: () => ({ line: `Long paste: ${PASTE_MODES[pasteSettings.value.mode].label}` }),
 
     panel() {
-        const { mode, threshold, maxInline } = pasteSettings.value;
+        const { mode, longFrom, maxInline } = pasteSettings.value;
         return { el: section({ icon: "paste", title: "Long paste" },
             segmented(Object.entries(PASTE_MODES).map(([value, { label }]) => [value, label]), mode, next => pasteSettings.set({ mode: next })),
             h("p", { class: "hint" }, PASTE_MODES[mode].hint),
             h("div", { class: "footnote" },
-                h("span", {}, `threshold ${count(threshold)} · chunks of ${count(effectiveChunkSize())}${maxInline ? ` · cap ${count(maxInline)}` : ""}`),
-                iconButton("edit", "Change the threshold and chunk size", askForLimits))) };
+                h("span", {}, `from ${count(longFrom)} characters${maxInline ? ` · cap ${count(maxInline)}` : ""}`),
+                iconButton("edit", "Change what counts as a long paste", askForLimit))) };
     },
 
     shortcuts: [["Alt+Ctrl+V", "invert one paste"]],
@@ -1873,7 +1863,6 @@ const pasteFeature = {
         ...Object.entries(PASTE_MODES).map(([mode, { label }]) =>
             [`Long paste: ${pasteSettings.value.mode === mode ? "●" : "○"} ${label}`, () => pasteSettings.set({ mode })]),
         [`${pasteSettings.value.debug ? "☑" : "☐"} Paste diagnostics in console`, () => pasteSettings.set({ debug: !pasteSettings.value.debug })],
-        ["Reset paste calibration", resetCalibration],
     ],
 
     report() {
@@ -1881,7 +1870,7 @@ const pasteFeature = {
         return {
             settings: pasteSettings.value,
             composer: composer && { matchedBy: composerSelectorFor(composer), tag: composer.tagName, editable: composer.isContentEditable },
-            lastFailure: replayState.lastFailure,
+            step: { ...replayState.step, size: String(replayState.step.size) }, lastFailure: replayState.lastFailure,
             notes: [...pasteLog.notes],
         };
     },
@@ -1890,7 +1879,8 @@ const pasteFeature = {
         get busy() { return replayState.busy; },
         get settings() { return pasteSettings.value; },
         set: patch => pasteSettings.set(patch),
-        isReplayedPaste, splitText,
+        get step() { return replayState.step; },
+        forgetRefusals, isReplayedPaste, splitText,
     },
 };
 
